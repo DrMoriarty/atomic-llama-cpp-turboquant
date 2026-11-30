@@ -1453,22 +1453,6 @@ void write_output_files() {
     }
 #endif
 
-    for (const std::string& btype : {"f16", "f32"}) {
-        hdr << "extern const void * arr_dmmv_tq4_1s_" << btype << "_f32_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_tq4_1s_" << btype << "_f32_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec_tq4_1s.comp") {
-            src << "const void * arr_dmmv_tq4_1s_" << btype << "_f32_data[3] = {mul_mat_vec_tq4_1s_" << btype << "_f32_data, mul_mat_vec_tq4_1s_" << btype << "_f32_subgroup_data, mul_mat_vec_tq4_1s_" << btype << "_f32_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_tq4_1s_" << btype << "_f32_len[3] =  {mul_mat_vec_tq4_1s_" << btype << "_f32_len,  mul_mat_vec_tq4_1s_" << btype << "_f32_subgroup_len, mul_mat_vec_tq4_1s_" << btype << "_f32_subgroup_no_shmem_len};\n";
-        }
-    }
-
-    hdr << "extern const void * arr_dmmv_id_tq4_1s_f32_f32_data[3];\n";
-    hdr << "extern const uint64_t arr_dmmv_id_tq4_1s_f32_f32_len[3];\n";
-    if (basename(input_filepath) == "mul_mat_vec_tq4_1s.comp") {
-        src << "const void * arr_dmmv_id_tq4_1s_f32_f32_data[3] = {mul_mat_vec_id_tq4_1s_f32_f32_data, mul_mat_vec_id_tq4_1s_f32_f32_subgroup_data, mul_mat_vec_id_tq4_1s_f32_f32_subgroup_no_shmem_data};\n";
-        src << "const uint64_t arr_dmmv_id_tq4_1s_f32_f32_len[3] =  {mul_mat_vec_id_tq4_1s_f32_f32_len,  mul_mat_vec_id_tq4_1s_f32_f32_subgroup_len, mul_mat_vec_id_tq4_1s_f32_f32_subgroup_no_shmem_len};\n";
-    }
-
     if (input_filepath == "") {
         write_file_if_changed(target_hpp, hdr.str());
     }
