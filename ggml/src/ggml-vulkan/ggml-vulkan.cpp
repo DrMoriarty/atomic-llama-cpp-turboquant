@@ -976,6 +976,9 @@ struct vk_device_struct {
     // [src0 0=fp32,1=fp16][dst]
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // fused K + V pair, same indexing as set_rows
+    vk_pipeline pipeline_set_rows_kv_i32[2][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_kv_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     vk_pipeline pipeline_rms_norm_f32;
@@ -1610,6 +1613,14 @@ struct vk_op_binary_push_constants {
 struct vk_op_concat_push_constants : vk_op_binary_push_constants {};
 static_assert(sizeof(vk_op_concat_push_constants) == sizeof(vk_op_binary_push_constants));
 static_assert(std::is_standard_layout_v<vk_op_concat_push_constants>);
+
+// Fused SET_ROWS pair (K + V cache write): shape and strides are shared between
+// the two ops, only the misalign offsets differ.
+struct vk_op_set_rows_kv_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t misalign_v;
+};
+static_assert(sizeof(vk_op_set_rows_kv_push_constants) <= 128, "sizeof(vk_op_set_rows_kv_push_constants) must be <= 128");
 
 struct vk_op_multi_add_push_constants {
     // shape for dst
@@ -5641,6 +5652,25 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     SET_ROWS(1, f16, _i32)
     SET_ROWS(1, f16, _i64)
 #undef SET_ROWS
+
+#define SET_ROWS_KV(src_idx, src, itype) \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_F32],  "set_rows_kv_" #src "_f32" #itype,  set_rows_kv_ ## src ## _f32 ## itype ## _len,  set_rows_kv_ ## src ## _f32 ## itype ## _data,  "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_F16],  "set_rows_kv_" #src "_f16" #itype,  set_rows_kv_ ## src ## _f16 ## itype ## _len,  set_rows_kv_ ## src ## _f16 ## itype ## _data,  "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_BF16], "set_rows_kv_" #src "_bf16" #itype, set_rows_kv_ ## src ## _bf16 ## itype ## _len, set_rows_kv_ ## src ## _bf16 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q1_0], "set_rows_kv_" #src "_q1_0" #itype, set_rows_kv_ ## src ## _q1_0 ## itype ## _len, set_rows_kv_ ## src ## _q1_0 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q2_0], "set_rows_kv_" #src "_q2_0" #itype, set_rows_kv_ ## src ## _q2_0 ## itype ## _len, set_rows_kv_ ## src ## _q2_0 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q4_0], "set_rows_kv_" #src "_q4_0" #itype, set_rows_kv_ ## src ## _q4_0 ## itype ## _len, set_rows_kv_ ## src ## _q4_0 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q4_1], "set_rows_kv_" #src "_q4_1" #itype, set_rows_kv_ ## src ## _q4_1 ## itype ## _len, set_rows_kv_ ## src ## _q4_1 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q5_0], "set_rows_kv_" #src "_q5_0" #itype, set_rows_kv_ ## src ## _q5_0 ## itype ## _len, set_rows_kv_ ## src ## _q5_0 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q5_1], "set_rows_kv_" #src "_q5_1" #itype, set_rows_kv_ ## src ## _q5_1 ## itype ## _len, set_rows_kv_ ## src ## _q5_1 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_Q8_0], "set_rows_kv_" #src "_q8_0" #itype, set_rows_kv_ ## src ## _q8_0 ## itype ## _len, set_rows_kv_ ## src ## _q8_0 ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true); \
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows_kv ## itype [src_idx][GGML_TYPE_IQ4_NL], "set_rows_kv_" #src "_iq4_nl" #itype, set_rows_kv_ ## src ## _iq4_nl ## itype ## _len, set_rows_kv_ ## src ## _iq4_nl ## itype ## _data, "main", 6, sizeof(vk_op_set_rows_kv_push_constants), {1, 1, 1}, {1}, 1, true);
+
+    SET_ROWS_KV(0, f32, _i32)
+    SET_ROWS_KV(0, f32, _i64)
+    SET_ROWS_KV(1, f16, _i32)
+    SET_ROWS_KV(1, f16, _i64)
+#undef SET_ROWS_KV
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_Q1_0], "cpy_q1_0_f32", cpy_q1_0_f32_len, cpy_q1_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_Q1_0), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_Q2_0], "cpy_q2_0_f32", cpy_q2_0_f32_len, cpy_q2_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_Q2_0), 1, 1}, {}, 1);
@@ -13285,6 +13315,86 @@ static void ggml_vk_set_rows(ggml_backend_vk_context * ctx, vk_context& subctx, 
     });
 }
 
+// Fused SET_ROWS pair: node_idx is a SET_ROWS whose successor is another
+// SET_ROWS with identical shapes, strides and types. One launch writes both.
+static void ggml_vk_set_rows_kv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * k = cgraph->nodes[node_idx];
+    const ggml_tensor * v = cgraph->nodes[node_idx + 1];
+
+    // Same skip rule as ggml_vk_set_rows
+    if (ggml_is_empty(k->src[0]) || ggml_is_empty(k->src[1])) {
+        return;
+    }
+
+    const uint32_t src0_type_size = ggml_type_size(k->src[0]->type);
+    const uint32_t src1_type_size = ggml_type_size(k->src[1]->type);
+    const uint32_t dst_type_size  = ggml_type_size(k->type);
+
+    vk_pipeline pipeline = nullptr;
+    if (k->src[0]->type == GGML_TYPE_F32 || k->src[0]->type == GGML_TYPE_F16) {
+        const int src_idx = k->src[0]->type == GGML_TYPE_F16;
+        if (k->src[1]->type == GGML_TYPE_I64) {
+            pipeline = ctx->device->pipeline_set_rows_kv_i64[src_idx][k->type];
+        } else if (k->src[1]->type == GGML_TYPE_I32) {
+            pipeline = ctx->device->pipeline_set_rows_kv_i32[src_idx][k->type];
+        }
+    }
+    if (pipeline == nullptr) {
+        std::cerr << "ggml_vulkan: Error: Missing op: SET_ROWS_KV for " << ggml_type_name(k->src[0]->type) << " to " << ggml_type_name(k->type) << std::endl;
+        GGML_ABORT("fatal error");
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    vk_op_set_rows_kv_push_constants pc {
+        {
+            (uint32_t)ggml_nelements(k->src[0]),
+            (uint32_t)k->src[0]->ne[0], (uint32_t)k->src[0]->ne[1], (uint32_t)k->src[0]->ne[2], (uint32_t)k->src[0]->ne[3], (uint32_t)k->src[0]->nb[0] / src0_type_size, (uint32_t)k->src[0]->nb[1] / src0_type_size, (uint32_t)k->src[0]->nb[2] / src0_type_size, (uint32_t)k->src[0]->nb[3] / src0_type_size,
+            (uint32_t)k->src[1]->ne[0], (uint32_t)k->src[1]->ne[1], (uint32_t)k->src[1]->ne[2], (uint32_t)k->src[1]->ne[3], (uint32_t)k->src[1]->nb[0] / src1_type_size, (uint32_t)k->src[1]->nb[1] / src1_type_size, (uint32_t)k->src[1]->nb[2] / src1_type_size, (uint32_t)k->src[1]->nb[3] / src1_type_size,
+            (uint32_t)k->ne[0], (uint32_t)k->ne[1], (uint32_t)k->ne[2], (uint32_t)k->ne[3], (uint32_t)k->nb[0] / dst_type_size, (uint32_t)k->nb[1] / dst_type_size, (uint32_t)k->nb[2] / dst_type_size, (uint32_t)k->nb[3] / dst_type_size,
+            0,
+            0.0f, 0.0f, 0,
+        },
+        0,
+    };
+    const uint32_t k_a = get_misalign_bytes(ctx, k->src[0]) / src0_type_size;
+    const uint32_t k_b = get_misalign_bytes(ctx, k->src[1]) / src1_type_size;
+    const uint32_t k_d = get_misalign_bytes(ctx, k) / dst_type_size;
+    const uint32_t v_a = get_misalign_bytes(ctx, v->src[0]) / src0_type_size;
+    const uint32_t v_b = get_misalign_bytes(ctx, v->src[1]) / src1_type_size;
+    const uint32_t v_d = get_misalign_bytes(ctx, v) / dst_type_size;
+    pc.bin.misalign_offsets = (k_a << 16) | (k_b << 8) | k_d;
+    pc.misalign_v = (v_a << 16) | (v_b << 8) | v_d;
+
+    vk_subbuffer k_src_buf = ggml_vk_tensor_subbuffer(ctx, k->src[0], true);
+    vk_subbuffer k_idx_buf = ggml_vk_tensor_subbuffer(ctx, k->src[1], true);
+    vk_subbuffer k_dst_buf = ggml_vk_tensor_subbuffer(ctx, k, true);
+    vk_subbuffer v_src_buf = ggml_vk_tensor_subbuffer(ctx, v->src[0], true);
+    vk_subbuffer v_idx_buf = ggml_vk_tensor_subbuffer(ctx, v->src[1], true);
+    vk_subbuffer v_dst_buf = ggml_vk_tensor_subbuffer(ctx, v, true);
+
+    // Same launch math as the SET_ROWS case in ggml_vk_op_f32
+    GGML_ASSERT(k->type != GGML_TYPE_TURBO2_0 && k->type != GGML_TYPE_TURBO3_0 && k->type != GGML_TYPE_TURBO4_0 && k->type != GGML_TYPE_TQ4_1S);
+    uint32_t ne = ggml_nelements(k->src[0]);
+    if (ggml_is_quantized(k->type)) {
+        // quants run 32 threads each doing QUANT_K elements
+        ne = CEIL_DIV(ne, 32 * ggml_blck_size(k->type));
+    } else {
+        // scalar types do one element per thread, running 512 threads
+        ne = CEIL_DIV(ne, 512);
+    }
+    std::array<uint32_t, 3> elements;
+    if (ne > 262144) {
+        elements = { 512, 512, CEIL_DIV(ne, 262144) };
+    } else if (ne > 512) {
+        elements = { 512, CEIL_DIV(ne, 512), 1 };
+    } else {
+        elements = { ne, 1, 1 };
+    }
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { k_src_buf, k_idx_buf, k_dst_buf, v_src_buf, v_idx_buf, v_dst_buf }, pc, elements);
+}
+
 static void ggml_vk_turbo_wht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
     int direction, group_size;
     memcpy(&direction, dst->op_params + 0, sizeof(int));
@@ -15670,7 +15780,11 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
         break;
     case GGML_OP_SET_ROWS:
-        ggml_vk_set_rows(ctx, compute_ctx, src0, src1, node);
+        if (ctx->num_additional_fused_ops) {
+            ggml_vk_set_rows_kv(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_set_rows(ctx, compute_ctx, src0, src1, node);
+        }
 
         break;
     case GGML_OP_TURBO_WHT:
@@ -17081,6 +17195,58 @@ static bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b
     return false;
 }
 
+// Match two consecutive SET_ROWS ops with identical shapes, strides and types,
+// e.g. the K and V cache writes of one layer. Both dsts must not overlap in
+// memory: two separate launches would be ordered by the sync tracking, the
+// fused kernel has no internal ordering between the halves.
+static bool ggml_vk_can_fuse_set_rows_kv(const struct ggml_cgraph * cgraph, int node_idx) {
+    if (node_idx + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * k = cgraph->nodes[node_idx];
+    const ggml_tensor * v = cgraph->nodes[node_idx + 1];
+
+    if (k->op != GGML_OP_SET_ROWS || v->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    if ((k->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (v->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        k->buffer == nullptr || v->buffer == nullptr) {
+        return false;
+    }
+    // turbo set_rows kernels have their own dispatch math and are out of scope
+    if (k->type == GGML_TYPE_TURBO2_0 || k->type == GGML_TYPE_TURBO3_0 || k->type == GGML_TYPE_TURBO4_0 || k->type == GGML_TYPE_TQ4_1S) {
+        return false;
+    }
+    // identical types so the shared push constants describe both halves
+    if (k->src[0]->type != v->src[0]->type || k->src[1]->type != v->src[1]->type || k->type != v->type) {
+        return false;
+    }
+    // identical shapes and strides (bytes) for src0, src1 and dst
+    if (!ggml_are_same_shape(k->src[0], v->src[0]) ||
+        !ggml_are_same_shape(k->src[1], v->src[1]) ||
+        !ggml_are_same_shape(k, v)) {
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (k->src[0]->nb[i] != v->src[0]->nb[i] ||
+            k->src[1]->nb[i] != v->src[1]->nb[i] ||
+            k->nb[i] != v->nb[i]) {
+            return false;
+        }
+    }
+    // both ops must have real work
+    if (ggml_is_empty(k->src[0]) || ggml_is_empty(k->src[1])) {
+        return false;
+    }
+    // the two writes must not overlap
+    if (ggml_vk_tensors_overlap(k, v, false)) {
+        return false;
+    }
+
+    return true;
+}
+
 static bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     GGML_UNUSED(ctx);
@@ -17420,6 +17586,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
                 op_srcs_fused_elementwise[2] = false;
+            } else if (ggml_vk_can_fuse_set_rows_kv(cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                // the K write (node i) also writes memory, the V write is bit 1, set below
+                ctx->fused_ops_write_mask |= 1;
+                fusion_string = "SET_ROWS_KV";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             } else if (ggml_vk_can_fuse_snake(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = 4;
                 fusion_string = "SNAKE";

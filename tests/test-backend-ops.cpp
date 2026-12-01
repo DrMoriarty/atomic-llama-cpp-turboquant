@@ -2584,6 +2584,102 @@ struct test_set_rows : public test_case {
     }
 };
 
+// GGML_OP_SET_ROWS x2: consecutive K + V cache write pair.
+// The graph keeps both set_rows adjacent with all inputs as leaves, so the
+// Vulkan fusion (one launch for both writes) fires on the unoptimized node
+// order. Concat keeps the adjacency; the output covers both caches.
+struct test_set_rows_kv : public test_case {
+    const ggml_type type_src;
+    const ggml_type type_dst;
+    const ggml_type type_idx;
+    const std::array<int64_t, 4> ne;
+    const int r; // rows to set
+
+    std::string vars() override {
+        return VARS_TO_STR5(type_src, type_dst, type_idx, ne, r);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SET_ROWS_KV";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_set_rows_kv(ggml_type type_src,
+            ggml_type type_dst,
+            ggml_type type_idx,
+            std::array<int64_t, 4> ne,
+            int r)
+        : type_src(type_src), type_dst(type_dst), type_idx(type_idx), ne(ne), r(r) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * dst_k = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], 1, 1);
+        ggml_set_name(dst_k, "dst_k");
+        ggml_tensor * dst_v = ggml_new_tensor_4d(ctx, type_dst, ne[0], ne[1], 1, 1);
+        ggml_set_name(dst_v, "dst_v");
+
+        ggml_tensor * src_k = ggml_new_tensor_4d(ctx, type_src, ne[0], r, 1, 1);
+        ggml_set_name(src_k, "src_k");
+        ggml_tensor * src_v = ggml_new_tensor_4d(ctx, type_src, ne[0], r, 1, 1);
+        ggml_set_name(src_v, "src_v");
+
+        ggml_tensor * row_idxs_k = ggml_new_tensor_3d(ctx, type_idx, r, 1, 1);
+        ggml_set_name(row_idxs_k, "row_idxs_k");
+        ggml_tensor * row_idxs_v = ggml_new_tensor_3d(ctx, type_idx, r, 1, 1);
+        ggml_set_name(row_idxs_v, "row_idxs_v");
+
+        ggml_tensor * out_k = ggml_set_rows(ctx, dst_k, src_k, row_idxs_k);
+        ggml_set_name(out_k, "out_k");
+        ggml_tensor * out_v = ggml_set_rows(ctx, dst_v, src_v, row_idxs_v);
+        ggml_set_name(out_v, "out_v");
+
+        // concat keeps both set_rows adjacent in the node order (post-order visit)
+        ggml_tensor * out = ggml_concat(ctx, out_k, out_v, 1);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
+            if (t->type == GGML_TYPE_I64 || t->type == GGML_TYPE_I32) {
+                init_set_rows_row_ids(t, ne[1]);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    double max_nmse_err() override {
+        if (type_dst == GGML_TYPE_Q2_0 || type_dst == GGML_TYPE_Q4_0 || type_dst == GGML_TYPE_Q4_1 ||
+            type_dst == GGML_TYPE_IQ4_NL ||
+            type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1 || type_dst == GGML_TYPE_Q8_0) {
+            // same estimate as test_set_rows
+            double err_estimate = 1.0f/8.0f;
+            if (type_src == GGML_TYPE_F16 && type_dst == GGML_TYPE_Q2_0) {
+                err_estimate *= 4.0f;
+            }
+            if (type_dst == GGML_TYPE_Q5_0 || type_dst == GGML_TYPE_Q5_1) {
+                err_estimate /= 2.0f;
+            }
+            if (type_dst == GGML_TYPE_Q8_0) {
+                err_estimate /= 8.0f;
+            }
+            err_estimate *= err_estimate;
+            if (type_src == GGML_TYPE_F16) {
+                err_estimate *= 16.0f;
+            }
+            err_estimate /= 0.25f*float(ne[0] * r);
+            return err_estimate;
+        }
+        return 1e-7;
+    }
+};
+
 // GGML_OP_TURBO_WHT
 struct test_turbo_wht : public test_case {
     const int64_t head_dim;
@@ -9077,6 +9173,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, false));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
     test_cases.emplace_back(new test_set_rows(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I32, { 1, 8, 1, 3 }, { 1, 1 }, 2, true));
+
+    // SET_ROWS K + V pair (fused into one launch on Vulkan, see SET_ROWS_KV)
+    for (ggml_type idx_type : {GGML_TYPE_I32, GGML_TYPE_I64}) {
+        for (ggml_type src_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            test_cases.emplace_back(new test_set_rows_kv(src_type, GGML_TYPE_Q4_0, idx_type, { 256, 16, 1, 1 }, 1));
+        }
+    }
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_I64, { 256, 16, 1, 1 }, 7));
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_I64, { 257, 11, 1, 1 }, 3));
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_I64, { 129, 8, 1, 1 }, 2));
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_I64, { 256, 16, 1, 1 }, 4));
+    // 2D dispatch grid (>512 workgroups) and multiple rows, prefill-like
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 256, 4096, 1, 1 }, 4096));
+    test_cases.emplace_back(new test_set_rows_kv(GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_I64, { 256, 64, 1, 1 }, 16));
 
     // TURBO_WHT tests
     for (int dir : {0, 1}) {
