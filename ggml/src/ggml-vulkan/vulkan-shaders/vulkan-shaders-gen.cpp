@@ -850,6 +850,14 @@ void process_shaders() {
         string_to_spv("get_rows_" + tname + "_f32", shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
     }
 
+    // Fused K+V projection pair for decode: one launch computes two matvec
+    // outputs sharing the f32 activation. Weight dtypes are baked into the
+    // shader source (q4_K for the K half, q6_K for the V half), so no
+    // DATA_A_* / B_TYPE defines are needed beyond the float types.
+    string_to_spv("mul_mat_vec_kv_q4k_q6k_f32_f32", "mul_mat_vec_kv_q4k_q6k.comp", merge_maps(base_dict, {{"D_TYPE", "float"}}));
+    string_to_spv("mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup", "mul_mat_vec_kv_q4k_q6k.comp", merge_maps(base_dict, {{"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+    string_to_spv("mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_no_shmem", "mul_mat_vec_kv_q4k_q6k.comp", merge_maps(base_dict, {{"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+
     // TurboQuant KV-cache dequant and get_rows (KV-only types, not in type_names)
     string_to_spv("dequant_turbo2_0", "dequant_turbo2_0.comp", merge_maps(base_dict, {{"DATA_A_TURBO2_0", "1"}, {"D_TYPE", "float16_t"}}));
     string_to_spv("get_rows_turbo2_0", "get_rows_quant.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_TURBO2_0", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
@@ -1453,6 +1461,14 @@ void write_output_files() {
             src << "const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_id_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_id_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
     }
+    }
+
+    // fused K+V projection pair (mul_mat_vec_kv_q4k_q6k.comp)
+    hdr << "extern const void * arr_dmmv_kv_q4k_q6k_f32_data[3];\n";
+    hdr << "extern const uint64_t arr_dmmv_kv_q4k_q6k_f32_len[3];\n";
+    if (basename(input_filepath) == "mul_mat_vec_kv_q4k_q6k.comp") {
+        src << "const void * arr_dmmv_kv_q4k_q6k_f32_data[3] = {mul_mat_vec_kv_q4k_q6k_f32_f32_data, mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_data, mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_no_shmem_data};\n";
+        src << "const uint64_t arr_dmmv_kv_q4k_q6k_f32_len[3] =  {mul_mat_vec_kv_q4k_q6k_f32_f32_len, mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_len, mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_no_shmem_len};\n";
     }
 
 #if defined(GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT) && defined(GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT)

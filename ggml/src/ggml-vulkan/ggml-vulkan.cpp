@@ -924,6 +924,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
+    // Fused K+V projection pair for decode: one launch computes two matvec
+    // outputs that share the f32 activation (q4_K K half + q6_K V half).
+    // Indexed by workgroup size class, reduction mode is baked in at creation.
+    vk_pipeline pipeline_dequant_mul_mat_vec_kv_f32_f32[DMMV_WG_SIZE_COUNT];
+
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
@@ -2420,6 +2425,8 @@ struct ggml_backend_vk_context {
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
     bool fused_cont_sum_rows {};
+    // the current MUL_MAT is fused with the next one into a K+V projection pair
+    bool fused_mat_vec_pair {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -5444,6 +5451,20 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
         }
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
+
+        // Fused K+V projection pair. NUM_COLS is fixed at 1: the fusion only
+        // targets single-token decode. NUM_ROWS stays at 1 (one K row + one V
+        // row per workgroup) instead of mirroring the separate kernels' rm_kq:
+        // each workgroup runs the two halves' barriers in sequence, so larger
+        // row counts just shrink the grid and serialize more work per wave.
+        // Measured on GCN wave64 for m=512, k=2304: 17.7us (NUM_ROWS 1) vs
+        // 20.2us (2) vs 30.3us (4).
+        const char *kv_name = reduc16 == SHADER_REDUCTION_MODE_SUBGROUP ? "mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup_no_shmem" :
+                              reduc16 == SHADER_REDUCTION_MODE_HYBRID   ? "mul_mat_vec_kv_q4k_q6k_f32_f32_subgroup" :
+                                                                          "mul_mat_vec_kv_q4k_q6k_f32_f32";
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_kv_f32_f32[w], kv_name,
+                                arr_dmmv_kv_q4k_q6k_f32_len[reduc16], arr_dmmv_kv_q4k_q6k_f32_data[reduc16], "main",
+                                mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup16, 1, 1}, 1, true, use_subgroups16, force_subgroup_size16);
     }
 
     // Wave64 id matvec mapping. The default K-quant id pipelines use the
@@ -7987,6 +8008,25 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
 }
 
+// Fused K+V projection pair. Only the q4_K (K) + q6_K (V) weight pair is
+// implemented. The workgroup class follows the same heuristic as the separate
+// kernels; when the two halves would pick different classes the pair is not
+// fused, so neither half changes its own kernel mapping.
+static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_kv(ggml_backend_vk_context * ctx, ggml_type k_type, ggml_type v_type, uint32_t m, uint32_t k) {
+    if (k_type != GGML_TYPE_Q4_K || v_type != GGML_TYPE_Q6_K) {
+        return nullptr;
+    }
+
+    const bool nvidia_intel = (ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL;
+    const bool k_large = nvidia_intel && m <= 8192 && k >= 1024;
+    const bool v_large = nvidia_intel && m < 4096 && k >= 1024;
+    if (k_large != v_large) {
+        return nullptr;
+    }
+
+    return ctx->device->pipeline_dequant_mul_mat_vec_kv_f32_f32[k_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP];
+}
+
 static vk_matmul_pipeline ggml_vk_get_mul_mat_mat_id_pipeline(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec) {
     VK_LOG_DEBUG("ggml_vk_get_mul_mat_mat_id_pipeline()");
     if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F32) {
@@ -9678,7 +9718,16 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     GGML_UNUSED(m);
 }
 
+static void ggml_vk_mul_mat_vec_kv_pair(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx);
+
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->fused_mat_vec_pair) {
+        // the graph fusion layer matched this MUL_MAT with the next one as a
+        // K+V projection pair; dispatch the fused kernel instead
+        ggml_vk_mul_mat_vec_kv_pair(ctx, subctx, cgraph, node_idx);
+        return;
+    }
+
     ggml_tensor * dst = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -9919,6 +9968,41 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     if (y_non_contig || quantize_y) {
         ctx->prealloc_y_need_sync = true;
     }
+}
+
+// One fused launch for two consecutive MUL_MAT matvec nodes that share the same
+// activation, e.g. the K and V projections of one decode layer. The graph
+// fusion layer only routes here after ggml_vk_can_fuse_mat_vec_pair accepted
+// the pair, so both halves are single-batch f32 matvecs with a supported
+// quantized weight pair and no dequant or 64b-indexing step is needed.
+static void ggml_vk_mul_mat_vec_kv_pair(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    ggml_tensor * dst_k = cgraph->nodes[node_idx];
+    ggml_tensor * dst_v = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * src0_k = dst_k->src[0];
+    const ggml_tensor * src0_v = dst_v->src[0];
+    const ggml_tensor * src1 = dst_k->src[1];
+
+    VK_LOG_DEBUG("ggml_vk_mul_mat_vec_kv_pair(k=" << src0_k->name << ", v=" << src0_v->name << ", y=" << src1->name << ")");
+
+    vk_pipeline dmmv = ggml_vk_get_dequantize_mul_mat_vec_kv(ctx, src0_k->type, src0_v->type, dst_k->ne[0], src0_k->ne[0]);
+    GGML_ASSERT(dmmv != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, dmmv, 1);
+
+    vk_subbuffer d_Dk  = ggml_vk_tensor_subbuffer(ctx, dst_k);
+    vk_subbuffer d_Dv  = ggml_vk_tensor_subbuffer(ctx, dst_v);
+    vk_subbuffer d_Qxk = ggml_vk_tensor_subbuffer(ctx, src0_k);
+    vk_subbuffer d_Qxv = ggml_vk_tensor_subbuffer(ctx, src0_v);
+    vk_subbuffer d_Qy  = ggml_vk_tensor_subbuffer(ctx, src1);
+
+    // single batch: the batch strides and broadcast factors are unused
+    const vk_mat_vec_push_constants pc = {
+        (uint32_t)src0_k->ne[0], (uint32_t)src1->ne[0], (uint32_t)src1->ne[0], (uint32_t)dst_k->ne[0],
+        0, 0, 0,
+        0,
+        0, 1, 1, 1, 1,
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, dmmv, { d_Qxk, d_Qxv, d_Qy, d_Dk, d_Dv }, pc, { (uint32_t)dst_k->ne[0], 1, 1 });
 }
 
 static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -17312,6 +17396,78 @@ static bool ggml_vk_can_fuse_set_rows_kv(const struct ggml_cgraph * cgraph, int 
     return true;
 }
 
+// Match two consecutive MUL_MAT matvec nodes sharing the same activation, e.g.
+// the K and V projections of one decode layer. One fused kernel computes both
+// outputs. The checks keep the shader simple: single token, f32 activation,
+// plain contiguous quantized weights, a supported weight-type pair, and no
+// trailing op on the V half that fuses better on its own.
+static bool ggml_vk_can_fuse_mat_vec_pair(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (node_idx + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * k = cgraph->nodes[node_idx];
+    const ggml_tensor * v = cgraph->nodes[node_idx + 1];
+
+    if (k->op != GGML_OP_MUL_MAT || v->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    if ((k->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (v->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        k->buffer == nullptr || v->buffer == nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * src1 = k->src[1];
+    const ggml_tensor * wk = k->src[0];
+    const ggml_tensor * wv = v->src[0];
+    if (src1 == nullptr || wk == nullptr || wv == nullptr || v->src[1] != src1) {
+        return false;
+    }
+
+    // decode matvec: one token, no batch, f32 activation, f32 outputs
+    if (k->ne[1] != 1 || v->ne[1] != 1 ||
+        k->ne[2] != 1 || v->ne[2] != 1 || k->ne[3] != 1 || v->ne[3] != 1 ||
+        k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32 ||
+        src1->ne[1] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (wk->ne[2] != 1 || wk->ne[3] != 1 || wv->ne[2] != 1 || wv->ne[3] != 1) {
+        return false;
+    }
+    // one workgroup grid covers both halves only for equal m and k
+    if (wk->ne[0] != wv->ne[0] || k->ne[0] != v->ne[0]) {
+        return false;
+    }
+    // the fused kernel reads both weights directly, so no dequant or 64b indexing
+    if (!ggml_vk_dim01_contiguous(wk) || !ggml_vk_dim01_contiguous(wv) || !ggml_vk_dim01_contiguous(src1)) {
+        return false;
+    }
+    if (ggml_nbytes(wk) > ctx->device->properties.limits.maxStorageBufferRange ||
+        ggml_nbytes(wv) > ctx->device->properties.limits.maxStorageBufferRange ||
+        ggml_nbytes(src1) > ctx->device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+    // integer-dot activation quantization path is not fused
+    if (ctx->device->integer_dot_product &&
+        ggml_vk_should_use_mmvq(ctx->device, (uint32_t)wk->ne[1], 1, (uint32_t)wk->ne[0], wk->type)) {
+        return false;
+    }
+    // supported weight-type pair (currently q4_K K half + q6_K V half)
+    if (ggml_vk_get_dequantize_mul_mat_vec_kv(ctx, wk->type, wv->type, (uint32_t)k->ne[0], (uint32_t)wk->ne[0]) == nullptr) {
+        return false;
+    }
+    // don't take the V half away from a MUL_MAT_ADD fusion
+    if (node_idx + 2 < cgraph->n_nodes) {
+        const ggml_tensor * next = cgraph->nodes[node_idx + 2];
+        if (next->op == GGML_OP_ADD && (next->src[0] == v || next->src[1] == v)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     GGML_UNUSED(ctx);
@@ -17580,6 +17736,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = num_adds - 1;
                 fusion_string = "MULTI_ADD";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_vk_can_fuse_mat_vec_pair(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_mat_vec_pair = true;
+                // the K half (node i) also writes memory, the V half is bit 1, set below
+                ctx->fused_ops_write_mask |= 1;
+                fusion_string = "MUL_MAT_VEC_KV";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_ADD })) {
                 ctx->num_additional_fused_ops = 2;
                 fusion_string = "MUL_MAT_ADD_ADD";
@@ -17796,6 +17960,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_cont_sum_rows = false;
+                ctx->fused_mat_vec_pair = false;
             }
         }
 
@@ -17842,6 +18007,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         i += ctx->num_additional_fused_ops;
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
+        ctx->fused_mat_vec_pair = false;
     }
 
     ctx->last_total_flops = total_flops;
