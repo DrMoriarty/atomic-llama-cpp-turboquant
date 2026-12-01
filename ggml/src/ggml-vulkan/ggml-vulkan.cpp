@@ -1058,6 +1058,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_sum_rows_f32;
+    vk_pipeline pipeline_sum_rows_strided_f32;
     vk_pipeline pipeline_fwht_f32[4];
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -2425,6 +2426,9 @@ struct ggml_backend_vk_context {
     vk::QueryPool query_pool;
     std::vector<const char *> query_fusion_names;
     std::vector<int> query_fusion_node_count;
+    // Per-node tensor the perf logger attributes a fused launch to; null means
+    // cgraph->nodes[idx] itself.
+    std::vector<ggml_tensor *> query_anchor_nodes;
     std::vector<ggml_tensor *> query_nodes;
     std::vector<int> query_node_idx;
     int32_t num_queries {};
@@ -5879,6 +5883,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_sum_rows_strided_f32, "sum_rows_strided_f32", sum_rows_strided_f32_len, sum_rows_strided_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     // Intel Windows driver older than 32.0.101.8860 will crash when using fwht kernels on Xe2+ GPUS so we gate that here
     const bool can_use_fwht = device->driver_id != vk::DriverId::eIntelProprietaryWindows ||
         device->architecture != vk_device_architecture::INTEL_XE2 ||
@@ -11718,6 +11723,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
     case GGML_OP_SUM_ROWS:
     case GGML_OP_MEAN:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            if (op == GGML_OP_SUM_ROWS && src0->ne[3] == 1 && src0->nb[0] != ggml_type_size(src0->type)) {
+                return ctx->device->pipeline_sum_rows_strided_f32;
+            }
             return ctx->device->pipeline_sum_rows_f32;
         }
         return nullptr;
@@ -12202,7 +12210,17 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     case GGML_OP_ARGMAX:
         {
             const uint32_t nr = ggml_nrows(src0);
-            if (nr > 262144) {
+            if (op == GGML_OP_SUM_ROWS && src0->ne[3] == 1 && src0->nb[0] != ggml_type_size(src0->type)) {
+                // strided sum kernel: one invocation per output element
+                const uint32_t wgs = CEIL_DIV(nr, (uint32_t)ctx->device->subgroup_size);
+                if (wgs > 262144) {
+                    elements = { 512, 512, CEIL_DIV(wgs, 262144) };
+                } else if (wgs > 512) {
+                    elements = { 512, CEIL_DIV(wgs, 512), 1 };
+                } else {
+                    elements = { wgs, 1, 1 };
+                }
+            } else if (nr > 262144) {
                 elements = { 512, 512, CEIL_DIV(nr, 262144) };
             } else if (nr > 512) {
                 elements = { 512, CEIL_DIV(nr, 512), 1 };
@@ -17105,8 +17123,18 @@ static bool ggml_vk_can_fuse_cont_sum_rows(const struct ggml_cgraph * cgraph, in
     if (src->nb[0] % sizeof(float) != 0) {
         return false;
     }
-    if (src->nb[0] != sizeof(float) && ggml_nbytes(src) > (size_t)1 << 20) {
+    // push constants carry whole-element strides; reject anything that would truncate
+    if (src->nb[1] % sizeof(float) != 0 || src->nb[2] % sizeof(float) != 0 || src->nb[3] % sizeof(float) != 0) {
         return false;
+    }
+    if (src->nb[0] != sizeof(float)) {
+        // strided-read kernel: one invocation per output element, single batch dim
+        if (src->ne[3] != 1) {
+            return false;
+        }
+        if (ggml_nbytes(src) > (size_t)1 << 20) {
+            return false;
+        }
     }
     return true;
 }
@@ -17432,6 +17460,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->num_queries = query_create_info.queryCount;
             ctx->query_fusion_names.resize(ctx->num_queries);
             ctx->query_fusion_node_count.resize(ctx->num_queries);
+            ctx->query_anchor_nodes.resize(ctx->num_queries);
             ctx->query_nodes.resize(ctx->num_queries);
             ctx->query_node_idx.resize(ctx->num_queries);
         }
@@ -17439,6 +17468,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->device->device.resetQueryPool(ctx->query_pool, 0, cgraph->n_nodes+1);
         std::fill(ctx->query_fusion_names.begin(), ctx->query_fusion_names.end(), nullptr);
         std::fill(ctx->query_fusion_node_count.begin(), ctx->query_fusion_node_count.end(), 0);
+        std::fill(ctx->query_anchor_nodes.begin(), ctx->query_anchor_nodes.end(), nullptr);
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
         std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
 
@@ -17689,7 +17719,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                        ggml_vk_can_fuse_cont_sum_rows(cgraph, i)) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_cont_sum_rows = true;
-                fusion_string = "CONT_SUM_ROWS";
+                // the copy is elided and the sum reads the strided source directly;
+                // attribute the launch to the sum node it computes
+                fusion_string = cgraph->nodes[i]->src[0]->nb[0] == sizeof(float) ? "CONT_SUM_ROWS" : "SUM_ROWS_STRIDED";
                 op_srcs_fused_elementwise[0] = false;
                 op_srcs_fused_elementwise[1] = false;
             }
@@ -17778,9 +17810,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
+            // a fused CONT+SUM_ROWS launch is attributed to the sum node it computes
+            ggml_tensor * query_node = ctx->fused_cont_sum_rows ? cgraph->nodes[i + 1] : cgraph->nodes[i];
             if (!vk_perf_logger_concurrent) {
                 // track a single node/fusion for the current query
-                ctx->query_nodes[ctx->query_idx] = cgraph->nodes[i];
+                ctx->query_nodes[ctx->query_idx] = query_node;
                 ctx->query_fusion_names[ctx->query_idx] = fusion_string;
                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
                 ggml_vk_sync_buffers(ctx, compute_ctx);
@@ -17788,6 +17822,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // track a fusion string and number of fused ops for the current node_idx
                 ctx->query_fusion_names[i] = fusion_string;
                 ctx->query_fusion_node_count[i] = ctx->num_additional_fused_ops;
+                ctx->query_anchor_nodes[i] = query_node;
             }
         }
 
@@ -17843,7 +17878,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     if (ggml_op_is_empty(cgraph->nodes[node_idx]->op)) {
                         continue;
                     }
-                    nodes.push_back(cgraph->nodes[node_idx]);
+                    nodes.push_back(ctx->query_anchor_nodes[node_idx] ? ctx->query_anchor_nodes[node_idx] : cgraph->nodes[node_idx]);
                     names.push_back(ctx->query_fusion_names[node_idx]);
                     node_idx += ctx->query_fusion_node_count[node_idx];
                 }
