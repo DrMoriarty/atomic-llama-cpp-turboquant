@@ -922,6 +922,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
+    // Wave64-specialized id matvec pipelines, filled per type where the
+    // wave64 mapping measured faster (subgroup_size == 64 devices only).
+    vk_pipeline pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_COUNT];
+
     // Activation pre-rotation for the TurboQuant rotated matmul path. One
     // pipeline serves TQ3_1S and TQ4_1S: they share the 32-element sign pattern
     // and butterfly, and the shader only touches the activation.
@@ -5419,6 +5423,22 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
     }
 
+    // Wave64 id matvec mapping. The default K-quant id pipelines use the
+    // wave32-tuned 64x4 mapping (rm_kq rows at wg_size_subgroup16). Measured
+    // on GCN wave64 (RX 580) the decode-time MoE gather path gains from
+    // dedicated shaders (mul_mat_vec_id_q3_k64.comp, mul_mat_vec_id_q5_0_64.comp):
+    // consecutive value runs per thread, coalesced dwordx4 B loads and a
+    // local scale decode without shared memory. Other types keep the default
+    // mapping.
+    if (use_subgroups && device->subgroup_size == 64) {
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k64_f32",
+            mul_mat_vec_id_q3_k64_f32_len, mul_mat_vec_id_q3_k64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q5_0], "mul_mat_vec_id_q5_0_64_f32",
+            mul_mat_vec_id_q5_0_64_f32_len, mul_mat_vec_id_q5_0_64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
+    }
+
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
@@ -8111,6 +8131,16 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
+    }
+
+    // Wave64 mapping override: per-type reworked id matvec pipelines for
+    // subgroup-size-64 devices (creation in ggml_vk_load_shaders). The
+    // wave64 pipelines are f32-B only, so the q8_1 path must not use them.
+    if (ctx->device->subgroup_size == 64) {
+        vk_pipeline wave64_p = ctx->device->pipeline_dequant_mul_mat_vec_id64_f32[a_type];
+        if (wave64_p != nullptr) {
+            return wave64_p;
+        }
     }
 
     return ctx->device->pipeline_dequant_mul_mat_vec_id_f32[dmmv_wg][a_type];

@@ -823,6 +823,18 @@ void process_shaders() {
         }
 #endif
 
+        // Wave64-specialized id matvec for q3_K and q5_0 (see
+        // mul_mat_vec_id_q3_k64.comp / mul_mat_vec_id_q5_0_64.comp):
+        // consecutive value runs per thread, coalesced dwordx4 B loads, local
+        // scale decode without shared memory. Only used on subgroup-size-64
+        // devices.
+        if (tname == "q3_k") {
+            string_to_spv("mul_mat_vec_id_q3_k64_f32", "mul_mat_vec_id_q3_k64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q3_K", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "q5_0") {
+            string_to_spv("mul_mat_vec_id_q5_0_64_f32", "mul_mat_vec_id_q5_0_64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q5_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));

@@ -1,0 +1,103 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Wave64-specialized q5_0 MUL_MAT_ID matvec.
+//
+// block_q5_0 value v: qs byte v%16 at nibble v/16, qh bit v, one scale d for
+// the whole 32-value block. Every thread owns a run of 16 consecutive values,
+// so B is read with coalesced dwordx4 loads and the block is decoded with a
+// handful of aligned loads: no shared memory, no barriers, no byte loads.
+// One wave64 subgroup per workgroup, 4 rows per workgroup.
+
+void compute_outputs(const uint32_t first_row) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 2 threads per 32-value block, 32 blocks per iteration
+    const uint it_size = gl_WorkGroupSize.x / 2;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ix = tid / 2;
+    const uint t = tid % 2;
+
+    // run = values 16t..16t+15: nibble 4*t, qh u16 word t
+    const uint shift = 4 * t;
+
+    FLOAT_TYPE temp[NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_it = (num_blocks_per_row + it_size - 1) / it_size;
+
+    for (uint it = 0; it < num_it; ++it) {
+        const uint i = it * it_size + ix;
+        if (i >= num_blocks_per_row) {
+            continue;
+        }
+
+        const uint b_idx = (b_offset + i * QUANT_K + t * 16) / 4;
+
+        vec4 bv[4];
+        [[unroll]] for (uint c = 0; c < 4; ++c) {
+            bv[c] = vec4(data_b_v4[b_idx + c]);
+        }
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+            const uint32_t qhu = uint32_t(data_a_packed16[ib].qh[t]);
+            const FLOAT_TYPE d = FLOAT_TYPE(data_a_packed16[ib].d);
+
+            FLOAT_TYPE dot = FLOAT_TYPE(0);
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                const uint32_t q32 = uint32_t(data_a_packed16[ib].qs[2 * c]) |
+                                     (uint32_t(data_a_packed16[ib].qs[2 * c + 1]) << 16);
+                const vec4 cv = vec4(unpack8(((q32 >> shift) & 0x0F0F0F0Fu) |
+                                             ((((qhu >> (4 * c)) & 0xFu) * 0x00204081u & 0x01010101u) << 4))) - FLOAT_TYPE(16);
+                dot = fma(bv[c].x, cv.x, fma(bv[c].y, cv.y, fma(bv[c].z, cv.z, bv[c].w * cv.w + dot)));
+            }
+            temp[n] = fma(d, dot, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                temp[n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+            }
+            data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row);
+}

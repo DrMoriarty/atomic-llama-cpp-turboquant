@@ -322,6 +322,9 @@ struct block_q3_K_packed16
     float16_t d;
 };
 
+// No packed32 alias for q3_K: the 110-byte block with 4-byte struct alignment
+// would get a std430 array stride of 112 and misread every block past index 0.
+
 #if defined(DATA_A_Q3_K)
 #define QUANT_K QUANT_K_Q3_K
 #define QUANT_R 1

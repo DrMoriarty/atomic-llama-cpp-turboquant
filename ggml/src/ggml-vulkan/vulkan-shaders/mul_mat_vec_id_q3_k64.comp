@@ -1,0 +1,123 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Wave64-specialized q3_K MUL_MAT_ID matvec.
+//
+// q3_K value layout (dequantize_row_q3_K): value v reads qs byte 32*(v/128) +
+// 16*((v%128 %32)/16) + (v%16) at bit shift 2*((v%128)/32), hmask byte
+// 16*((v%128 %32)/16) + (v%16) at bit v/32, scale index v/16. Every thread owns
+// a run of 16 consecutive values (one scale group), so
+// - B is read with coalesced dwordx4 loads,
+// - qs and hmask come from one aligned u16 window per thread,
+// - every thread decodes its 6-bit sub-block scale locally: no shared memory,
+//   no barriers, no shuffles.
+// One wave64 subgroup per workgroup, 8 rows per workgroup.
+
+void compute_outputs(const uint32_t first_row) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 16 threads per 256-value block, 4 blocks per iteration
+    const uint it_size = gl_WorkGroupSize.x / 16;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ix = tid / 16;
+    const uint t = tid % 16;
+
+    // run = values 16t..16t+15
+    const uint is = t;
+    const uint shift = 2 * ((t % 8) / 2);
+    const uint q16base = 16 * (t / 8) + 8 * (t % 2);
+    const uint h16base = 8 * (t % 2);
+    const uint hbit = t / 2;
+
+    // 6-bit scale of sub-block is: low nibble plus 2 high bits, spread over the
+    // aux u32 halves by dequantize_row_q3_K
+    const uint is2 = is % 2;
+    const uint w_low_idx = (is % 8) / 2;
+    const uint w_high_idx = 4 + (is % 4) / 2;
+    const uint low_shift = 8 * is2 + 4 * (is / 8);
+    const uint high_shift = 8 * is2 + 2 * (is / 4);
+
+    FLOAT_TYPE temp[NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_it = (num_blocks_per_row + it_size - 1) / it_size;
+
+    for (uint it = 0; it < num_it; ++it) {
+        const uint i = it * it_size + ix;
+        if (i >= num_blocks_per_row) {
+            continue;
+        }
+
+        const uint b_idx = (b_offset + i * QUANT_K + t * 16) / 4;
+
+        vec4 bv[4];
+        [[unroll]] for (uint c = 0; c < 4; ++c) {
+            bv[c] = vec4(data_b_v4[b_idx + c]);
+        }
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+            const uint32_t w_l = uint32_t(data_a_packed16[ib].scales[w_low_idx]);
+            const uint32_t w_h = uint32_t(data_a_packed16[ib].scales[w_high_idx]);
+            const uint32_t sc6 = ((w_l >> low_shift) & 0xF) | (((w_h >> high_shift) & 3) << 4);
+            const FLOAT_TYPE dsc = FLOAT_TYPE(data_a[ib].d) * (FLOAT_TYPE(sc6) - FLOAT_TYPE(32));
+
+            FLOAT_TYPE dot = FLOAT_TYPE(0);
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                const uint32_t q32 = uint32_t(data_a_packed16[ib].qs[q16base + 2 * c]) |
+                                     (uint32_t(data_a_packed16[ib].qs[q16base + 2 * c + 1]) << 16);
+                const uint32_t hm32 = uint32_t(data_a_packed16[ib].hmask[h16base + 2 * c]) |
+                                      (uint32_t(data_a_packed16[ib].hmask[h16base + 2 * c + 1]) << 16);
+                const vec4 cv = vec4(unpack8(((q32 >> shift) & 0x03030303u) |
+                                             (((hm32 >> hbit) & 0x01010101u) << 2))) - FLOAT_TYPE(4);
+                dot = fma(bv[c].x, cv.x, fma(bv[c].y, cv.y, fma(bv[c].z, cv.z, bv[c].w * cv.w + dot)));
+            }
+            temp[n] = fma(dsc, dot, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                temp[n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+            }
+            data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row);
+}
