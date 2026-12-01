@@ -748,6 +748,11 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_late_softmax
     { 5, 0, 4 }, // reshape->src[0]  == soft_max
 };
 
+// MoE expert reduce tail built by build_moe_ffn for decode (n_tokens == 1):
+// cont(permute(experts)) is elided and sum_rows reads the strided source directly
+static constexpr std::initializer_list<ggml_op> cont_sum_rows          { GGML_OP_CONT, GGML_OP_SUM_ROWS };
+static constexpr std::initializer_list<std::array<int, 3>> cont_sum_rows_edges { { 1, 0, 0 } };
+
 enum topk_moe_mode {
     TOPK_MOE_EARLY_SOFTMAX,
     TOPK_MOE_EARLY_SOFTMAX_NORM,
@@ -1991,6 +1996,7 @@ struct vk_op_upscale_push_constants {
 struct vk_op_sum_rows_push_constants
 {
     uint32_t n_cols;
+    uint32_t nb00;
     uint32_t ne01, ne02;
     uint32_t nb01, nb02, nb03;
     uint32_t nb11, nb12, nb13;
@@ -2004,6 +2010,7 @@ static vk_op_sum_rows_push_constants vk_op_sum_rows_push_constants_init(const gg
     uint32_t type_size = (uint32_t)ggml_type_size(src->type);
     vk_op_sum_rows_push_constants p = {};
     p.n_cols = (uint32_t)n_cols;
+    p.nb00 = (uint32_t)src->nb[0] / type_size;
     p.ne01 = (uint32_t)src->ne[1];
     p.ne02 = (uint32_t)src->ne[2];
     p.nb01 = (uint32_t)src->nb[1] / type_size;
@@ -2411,6 +2418,7 @@ struct ggml_backend_vk_context {
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
+    bool fused_cont_sum_rows {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
@@ -15776,7 +15784,12 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     case GGML_OP_CPY:
     case GGML_OP_CONT:
     case GGML_OP_DUP:
-        ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        if (ctx->fused_cont_sum_rows) {
+            // fused CONT+SUM_ROWS: the copy is elided, the sum reads the strided source directly
+            ggml_vk_sum_rows(ctx, compute_ctx, src0, cgraph->nodes[node_idx + 1]);
+        } else {
+            ggml_vk_cpy(ctx, compute_ctx, src0, node);
+        }
 
         break;
     case GGML_OP_SET_ROWS:
@@ -17074,6 +17087,30 @@ static bool ggml_vk_can_fuse_topk_moe(ggml_backend_vk_context * ctx, const struc
     return true;
 }
 
+// Fuse cont + sum_rows for the MoE expert reduce tail: the copy is elided and
+// sum_rows reads the strided source directly. Row-contiguous sources are always
+// safe (coalesced loads); scattered sources must stay small enough for L2 reuse.
+static bool ggml_vk_can_fuse_cont_sum_rows(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * src = cgraph->nodes[node_idx]->src[0];
+    const ggml_tensor * dst = cgraph->nodes[node_idx + 1];
+
+    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // sum_rows keeps the row count of src
+    if (dst->ne[1] != src->ne[1] || dst->ne[2] != src->ne[2] || dst->ne[3] != src->ne[3]) {
+        return false;
+    }
+    // the shader indexes elements within a row, so the stride must be a whole number of elements
+    if (src->nb[0] % sizeof(float) != 0) {
+        return false;
+    }
+    if (src->nb[0] != sizeof(float) && ggml_nbytes(src) > (size_t)1 << 20) {
+        return false;
+    }
+    return true;
+}
+
 static bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                            int node_idx) {
     GGML_UNUSED(ctx);
@@ -17505,6 +17542,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
         ctx->fused_topk_moe_scale = false;
+        ctx->fused_cont_sum_rows = false;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
             uint32_t num_adds = ggml_vk_fuse_multi_add(ctx, cgraph, i);
@@ -17646,6 +17684,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_mode = TOPK_MOE_LATE_SOFTMAX;
                 fusion_string = "TOPK_MOE_LATE_SOFTMAX";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, cont_sum_rows, { i + 1 }) &&
+                       ggml_check_edges(cgraph, i, cont_sum_rows_edges) &&
+                       ggml_vk_can_fuse_cont_sum_rows(cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_cont_sum_rows = true;
+                fusion_string = "CONT_SUM_ROWS";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             }
             if (ctx->fused_topk_moe_mode != TOPK_MOE_COUNT) {
                 // Look for an additional scale op to fuse - occurs in deepseek2 and nemotron3 nano.
@@ -17717,6 +17763,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_ops_write_mask = 1;
                 ctx->fused_topk_moe_mode = TOPK_MOE_COUNT;
                 ctx->fused_topk_moe_scale = false;
+                ctx->fused_cont_sum_rows = false;
             }
         }
 

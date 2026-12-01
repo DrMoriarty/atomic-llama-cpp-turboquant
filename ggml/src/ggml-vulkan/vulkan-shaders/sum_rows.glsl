@@ -3,6 +3,7 @@
 layout (push_constant) uniform parameter
 {
     uint n_cols;
+    uint nb00;
     uint ne01, ne02;
     uint nb01, nb02, nb03;
     uint nb11, nb12, nb13;

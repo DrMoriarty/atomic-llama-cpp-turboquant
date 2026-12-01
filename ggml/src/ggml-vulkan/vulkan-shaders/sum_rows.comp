@@ -30,7 +30,7 @@ void main() {
     tmp[col] = FLOAT_TYPE(0.0);
 
     for (uint i = col; i < p.n_cols; i += BLOCK_SIZE) {
-        tmp[col] += FLOAT_TYPE(data_a[src_idx + i]);
+        tmp[col] += FLOAT_TYPE(data_a[src_idx + i * p.nb00]);
     }
 
     barrier();
