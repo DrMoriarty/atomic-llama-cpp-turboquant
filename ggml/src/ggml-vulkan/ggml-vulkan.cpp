@@ -5506,7 +5506,16 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // already runs a 64-thread workgroup with 8 consecutive values per thread
     // and B shared across rows, and the id path is DRAM-payload-bound
     // (~192 GB/s effective on 4-expert gathers), so q8_0 keeps the stock
-    // mapping on both paths.
+    // mapping on both paths. q6_K got the same treatment (16-value runs per
+    // thread, rows 1..8 on the id path, 1..8 on the plain path across
+    // m=2304/4096/98304 shapes): the stock K-quant mapping is already a
+    // 64-thread workgroup reading each ql/qh byte once for two values (one
+    // u32 ql + one u32 qh + B per thread per block), while the run-per-thread
+    // shader reads 32 A bytes for the same 16 values; removing the LDS/barrier
+    // cost does not pay for that, so no line beat the stock shader except a
+    // lm_head tie at rows=8 (1017 vs 1020 us) and the id path landed within
+    // noise (best rows=4: -4% on one shape, +4% on the other). q6_K keeps the
+    // stock mapping on both paths.
     if (use_subgroups && device->subgroup_size == 64) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_q3_k64_f32",
             mul_mat_vec_q3_k64_f32_len, mul_mat_vec_q3_k64_f32_data,
