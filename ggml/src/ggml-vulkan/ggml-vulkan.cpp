@@ -5500,7 +5500,13 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // on GCN wave64 (attn_q-sized matvecs, 25% faster than the stock shader);
     // at m=512 it matches the stock mapping. q4_K and q5_K were swept at
     // rows-per-workgroup 1..8 in-model on the RX 580 and never beat the stock
-    // shader, so those types keep the stock pipeline (no entry below).
+    // shader, so those types keep the stock pipeline (no entry below). q8_0 got
+    // the same sweep on both paths (plain and id, 16-value runs per thread,
+    // rows 1..8) and also never beat the stock shader: the stock q8_0 mapping
+    // already runs a 64-thread workgroup with 8 consecutive values per thread
+    // and B shared across rows, and the id path is DRAM-payload-bound
+    // (~192 GB/s effective on 4-expert gathers), so q8_0 keeps the stock
+    // mapping on both paths.
     if (use_subgroups && device->subgroup_size == 64) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_q3_k64_f32",
             mul_mat_vec_q3_k64_f32_len, mul_mat_vec_q3_k64_f32_data,
