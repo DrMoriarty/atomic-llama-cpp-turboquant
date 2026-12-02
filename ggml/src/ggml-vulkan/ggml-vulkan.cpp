@@ -5470,16 +5470,23 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // Wave64 id matvec mapping. The default K-quant id pipelines use the
     // wave32-tuned 64x4 mapping (rm_kq rows at wg_size_subgroup16). Measured
     // on GCN wave64 (RX 580) the decode-time MoE gather path gains from
-    // dedicated shaders (mul_mat_vec_id_q3_k64.comp, mul_mat_vec_id_q5_0_64.comp):
-    // consecutive value runs per thread, coalesced dwordx4 B loads and a
-    // local scale decode without shared memory. Other types keep the default
-    // mapping.
+    // dedicated shaders (mul_mat_vec_id_q3_k64.comp and the other *64.comp
+    // files): consecutive value runs per thread, coalesced dwordx4 B loads and
+    // a local scale decode without shared memory. Other types keep the default
+    // mapping. Rows per workgroup per type measured in-model on the RX 580:
+    // q2_K 5, q4_0 4 (q3_K 8, q5_0 4 from the earlier sweep).
     if (use_subgroups && device->subgroup_size == 64) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k64_f32",
             mul_mat_vec_id_q3_k64_f32_len, mul_mat_vec_id_q3_k64_f32_data,
             "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q5_0], "mul_mat_vec_id_q5_0_64_f32",
             mul_mat_vec_id_q5_0_64_f32_len, mul_mat_vec_id_q5_0_64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q2_K], "mul_mat_vec_id_q2_k64_f32",
+            mul_mat_vec_id_q2_k64_f32_len, mul_mat_vec_id_q2_k64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {5, 1, 1}, {64, 5}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q4_0], "mul_mat_vec_id_q4_0_64_f32",
+            mul_mat_vec_id_q4_0_64_f32_len, mul_mat_vec_id_q4_0_64_f32_data,
             "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
     }
 

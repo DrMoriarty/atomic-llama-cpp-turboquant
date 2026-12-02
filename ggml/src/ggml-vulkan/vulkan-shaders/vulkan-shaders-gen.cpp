@@ -823,8 +823,8 @@ void process_shaders() {
         }
 #endif
 
-        // Wave64-specialized id matvec for q3_K and q5_0 (see
-        // mul_mat_vec_id_q3_k64.comp / mul_mat_vec_id_q5_0_64.comp):
+        // Wave64-specialized id matvec for q3_K, q5_0, q2_K and q4_0 (see
+        // mul_mat_vec_id_q3_k64.comp and the other *64.comp files):
         // consecutive value runs per thread, coalesced dwordx4 B loads, local
         // scale decode without shared memory. Only used on subgroup-size-64
         // devices.
@@ -833,6 +833,12 @@ void process_shaders() {
         }
         if (tname == "q5_0") {
             string_to_spv("mul_mat_vec_id_q5_0_64_f32", "mul_mat_vec_id_q5_0_64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q5_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "q2_k") {
+            string_to_spv("mul_mat_vec_id_q2_k64_f32", "mul_mat_vec_id_q2_k64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q2_K", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "q4_0") {
+            string_to_spv("mul_mat_vec_id_q4_0_64_f32", "mul_mat_vec_id_q4_0_64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q4_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
         // Dequant shaders
