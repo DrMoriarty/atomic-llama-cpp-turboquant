@@ -936,6 +936,11 @@ struct vk_device_struct {
     // wave64 mapping measured faster (subgroup_size == 64 devices only).
     vk_pipeline pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_COUNT];
 
+    // Wave64-specialized plain matvec pipeline for q3_K single-column f32-B
+    // decode matvecs (subgroup_size == 64 devices only, creation in
+    // ggml_vk_load_shaders). Null on devices without a measured win.
+    vk_pipeline pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_COUNT];
+
     // Activation pre-rotation for the TurboQuant rotated matmul path. One
     // pipeline serves TQ3_1S and TQ4_1S: they share the 32-element sign pattern
     // and butterfly, and the shader only touches the activation.
@@ -5490,6 +5495,18 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
     }
 
+    // Wave64 plain matvec mapping for single-token decode (one wave64 subgroup
+    // per workgroup, dedicated *64.comp shaders). Only q3_K has a measured win
+    // on GCN wave64 (attn_q-sized matvecs, 25% faster than the stock shader);
+    // at m=512 it matches the stock mapping. q4_K and q5_K were swept at
+    // rows-per-workgroup 1..8 in-model on the RX 580 and never beat the stock
+    // shader, so those types keep the stock pipeline (no entry below).
+    if (use_subgroups && device->subgroup_size == 64) {
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_q3_k64_f32",
+            mul_mat_vec_q3_k64_f32_len, mul_mat_vec_q3_k64_f32_data,
+            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
+    }
+
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
@@ -8010,6 +8027,17 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
+    }
+
+    // Wave64 plain matvec override: per-type reworked pipelines for
+    // subgroup-size-64 devices (creation in ggml_vk_load_shaders). The wave64
+    // shaders are f32-B single-column only, so f16-B, q8_1 and multi-column
+    // cases keep the stock mapping.
+    if (b_type == GGML_TYPE_F32 && num_cols == 1 && ctx->device->subgroup_size == 64) {
+        vk_pipeline wave64_p = ctx->device->pipeline_dequant_mul_mat_vec64_f32[a_type];
+        if (wave64_p != nullptr) {
+            return wave64_p;
+        }
     }
 
     return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
