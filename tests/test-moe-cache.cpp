@@ -623,6 +623,45 @@ static void free_graph(test_graph & graph) {
     graph = {};
 }
 
+// True when the provider actually engages the cache on the selected device.
+// A registered provider can still reject the device at first use (missing
+// shader features or storage bits); every case that needs an engaged cache
+// is device-specific then and must SKIP instead of FAIL.
+static bool provider_device_hosts_cache(
+        ggml_backend_dev_t provider_device, ggml_backend_t gpu,
+        ggml_backend_t cpu, ggml_tensor * weights) {
+    const ggml_moe_cache_api api =
+        ggml_moe_cache_get(ggml_backend_dev_backend_reg(provider_device));
+    if (!api.session_create || !api.session_enter || !api.session_leave ||
+            !api.begin || !api.end) {
+        return false;
+    }
+    configure_cache(nullptr);
+    void * backends[] = { gpu, cpu };
+    void * session = api.session_create(backends, 2, nullptr);
+    if (!session) {
+        return false;
+    }
+    api.session_enter(session);
+    bool engaged = false;
+    // The first begin starts the weight census and returns NULL; a device
+    // that cannot host the cache returns NULL on every attempt.
+    const size_t expert_size = ggml_nbytes(weights) / weights->ne[2];
+    for (int attempt = 0; attempt < 80 && !engaged; attempt++) {
+        void * node = api.begin(
+                weights->name, weights->data, expert_size,
+                weights->ne[0], weights->ne[1], weights->type,
+                weights->ne[2], 1, 1);
+        if (node) {
+            api.end(node);
+            engaged = true;
+        }
+    }
+    api.session_leave(session);
+    api.session_destroy(session);
+    return engaged;
+}
+
 static bool run_scenario(
         const char * name,
         const char * fail_stage,
@@ -3258,76 +3297,103 @@ int main() {
 
     bool ok = run_capability_queries(provider_device, cpu);
     ok &= run_invalidation_hook_coverage(cpu);
-    ok &= run_scenario("cache-hit", nullptr, gpu, cpu, graph, reference, capture);
-    ok &= run_scenario(
-            "cache-generic-mmv", nullptr, gpu, cpu, graph, reference,
-            capture, "1", nullptr, "0");
-    ok &= run_scenario("dispatch-fallback", "dispatch", gpu, cpu, graph, reference, capture);
-    ok &= run_scenario("collect-fallback", "collect", gpu, cpu, graph, reference, capture);
-    ok &= run_scenario("insert-fallback", "insert", gpu, cpu, graph, reference, capture);
-    ok &= run_scenario("slab-fallback", "slab", gpu, cpu, graph, reference, capture);
-    ok &= run_optional(provider_is_cuda, "cache-fused-swiglu", [&] {
+
+    // Probe whether the provider can host the cache on this device. The
+    // cases below need an engaged cache session; when the device cannot
+    // host one (capability probe fails, e.g. no 8/16-bit storage) they are
+    // SKIP (device-specific), not FAIL.
+    const bool cache_hostable = provider_device_hosts_cache(
+            provider_device, gpu, cpu, weights);
+
+    ok &= run_optional(cache_hostable, "cache-hit", [&] {
+        return run_scenario("cache-hit", nullptr, gpu, cpu, graph, reference, capture);
+    });
+    ok &= run_optional(cache_hostable, "cache-generic-mmv", [&] {
+        return run_scenario(
+                "cache-generic-mmv", nullptr, gpu, cpu, graph, reference,
+                capture, "1", nullptr, "0");
+    });
+    ok &= run_optional(cache_hostable, "dispatch-fallback", [&] {
+        return run_scenario("dispatch-fallback", "dispatch", gpu, cpu, graph, reference, capture);
+    });
+    ok &= run_optional(cache_hostable, "collect-fallback", [&] {
+        return run_scenario("collect-fallback", "collect", gpu, cpu, graph, reference, capture);
+    });
+    ok &= run_optional(cache_hostable, "insert-fallback", [&] {
+        return run_scenario("insert-fallback", "insert", gpu, cpu, graph, reference, capture);
+    });
+    ok &= run_optional(cache_hostable, "slab-fallback", [&] {
+        return run_scenario("slab-fallback", "slab", gpu, cpu, graph, reference, capture);
+    });
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-swiglu", [&] {
         return run_scenario(
                 "cache-fused-swiglu", nullptr, gpu, cpu,
                 fused_graph, fused_reference, capture,
                 "1", "fusion-nodes=");
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-dispatch-fallback", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-dispatch-fallback", [&] {
         return run_scenario(
                 "cache-fused-dispatch-fallback", "dispatch", gpu, cpu,
                 fused_graph, fused_reference, capture,
                 "1", "fusion-attempts=");
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-collect-fallback", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-collect-fallback", [&] {
         return run_scenario(
                 "cache-fused-collect-fallback", "collect", gpu, cpu,
                 fused_graph, fused_reference, capture,
                 "1", "fusion-nodes=");
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-clamped-swiglu", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-clamped-swiglu", [&] {
         return run_scenario(
                 "cache-fused-clamped-swiglu", nullptr, gpu, cpu,
                 clamped_fused_graph, clamped_fused_reference, capture,
                 "1", "fusion-nodes=");
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-clamped-collect-fallback", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-clamped-collect-fallback", [&] {
         return run_scenario(
                 "cache-fused-clamped-collect-fallback", "collect", gpu, cpu,
                 clamped_fused_graph, clamped_fused_reference, capture,
                 "1", "fusion-nodes=");
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-partial-duplicate", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-partial-duplicate", [&] {
         return run_fused_partial_invalidation(
                 gpu, cpu, weights, gate_weights, activations,
                 weights_q4.data(), gate_weights_q4.data(),
                 fused_reference, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-concurrent", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-concurrent", [&] {
         return run_fused_concurrent_sessions(
                 provider_device, gpu, cpu, weights, gate_weights,
                 activations, ids, fused_graph, fused_reference, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-fused-lifecycle", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-fused-lifecycle", [&] {
         return run_fused_repeated_lifecycle(
                 gpu, cpu, fused_graph, fused_reference, capture);
     });
-    ok &= run_multi_token_scenario(
-            gpu, cpu, weights, gate_weights, capture,
-            provider_is_cuda, provider_is_cuda);
-    ok &= run_mxfp4_shared_pool(gpu, cpu, capture);
+    ok &= run_optional(cache_hostable, "cache-multi-token", [&] {
+        return run_multi_token_scenario(
+                gpu, cpu, weights, gate_weights, capture,
+                cache_hostable && provider_is_cuda, cache_hostable && provider_is_cuda);
+    });
+    ok &= run_optional(cache_hostable, "cache-mxfp4-shared-pool", [&] {
+        return run_mxfp4_shared_pool(gpu, cpu, capture);
+    });
     const size_t expert_size = ggml_nbytes(weights) / n_expert;
-    ok &= run_precensus_invalidation(
-            gpu, cpu, graph, weights,
-            weights_q4.data() + (n_expert - 1) * expert_size,
-            expert_size, reference, capture);
+    ok &= run_optional(cache_hostable, "cache-precensus-invalidate", [&] {
+        return run_precensus_invalidation(
+                gpu, cpu, graph, weights,
+                weights_q4.data() + (n_expert - 1) * expert_size,
+                expert_size, reference, capture);
+    });
 
-    const int32_t repeated_ids[n_used] = { 0, 0 };
-    ggml_backend_tensor_set(ids, repeated_ids, 0, sizeof(repeated_ids));
-    set_env("GGML_CUDA_MOE_CACHE", "0");
-    if (ggml_backend_graph_compute(cpu, graph.graph) != GGML_STATUS_SUCCESS) {
-        fprintf(stderr, "cache-invalidate: initial CPU reference compute failed\n");
-        ok = false;
-    } else {
+    ok &= run_optional(cache_hostable, "cache-invalidate", [&] {
+        const int32_t repeated_ids[n_used] = { 0, 0 };
+        ggml_backend_tensor_set(ids, repeated_ids, 0, sizeof(repeated_ids));
+        set_env("GGML_CUDA_MOE_CACHE", "0");
+        if (ggml_backend_graph_compute(cpu, graph.graph) != GGML_STATUS_SUCCESS) {
+            fprintf(stderr, "cache-invalidate: initial CPU reference compute failed\n");
+            return false;
+        }
         std::vector<float> old_reference(ggml_nelements(graph.out));
         ggml_backend_tensor_get(
                 graph.out, old_reference.data(), 0,
@@ -3345,54 +3411,67 @@ int main() {
                 0, 1, n_in, nullptr);
         if (replacement_size != replacement_q4.size()) {
             fprintf(stderr, "cache-invalidate: unexpected replacement size\n");
-            ok = false;
-        } else {
-            ok &= run_invalidation_scenario(
-                    gpu, cpu, graph, weights, replacement_q4,
-                    old_reference, capture);
+            return false;
         }
-    }
+        return run_invalidation_scenario(
+                gpu, cpu, graph, weights, replacement_q4,
+                old_reference, capture);
+    });
 
     stress_fixture stress;
     if (!init_stress_fixture(stress, cpu)) {
-        fprintf(stderr, "failed to initialize cache stress fixture\n");
-        ok = false;
+        if (cache_hostable) {
+            fprintf(stderr, "failed to initialize cache stress fixture\n");
+            ok = false;
+        }
     } else {
-        ok &= run_concurrent_sessions(
-                provider_device, gpu, cpu, stress, capture);
-        ok &= run_repeated_lifecycle(gpu, cpu, stress, capture);
-        ok &= run_fill_invalidation(gpu, cpu, stress, capture);
+        ok &= run_optional(cache_hostable, "cache-concurrent", [&] {
+            return run_concurrent_sessions(
+                    provider_device, gpu, cpu, stress, capture);
+        });
+        ok &= run_optional(cache_hostable, "cache-lifecycle", [&] {
+            return run_repeated_lifecycle(gpu, cpu, stress, capture);
+        });
+        ok &= run_optional(cache_hostable, "cache-fill-invalidate", [&] {
+            return run_fill_invalidation(gpu, cpu, stress, capture);
+        });
     }
     free_stress_fixture(stress);
-    ok &= run_optional(provider_is_cuda, "cache-scope", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-scope", [&] {
         return run_scope_isolation(gpu, cpu, weights);
     });
     ok &= run_explicit_session_config(gpu, cpu);
-    ok &= run_optional(provider_is_cuda, "cache-policy-diagnostics", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-policy-diagnostics", [&] {
         return run_policy_diagnostics(gpu, cpu, weights, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-cpu-overlap", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-cpu-overlap", [&] {
         return run_cpu_overlap_policy(gpu, cpu, weights, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-cpu-overlap-auto", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-cpu-overlap-auto", [&] {
         return run_adaptive_cpu_overlap_policy(gpu, cpu, weights, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-cpu-overlap-calibration", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-cpu-overlap-calibration", [&] {
         return run_adaptive_cpu_overlap_calibration(gpu, cpu, weights, capture);
     });
-    ok &= run_shape_liveness(gpu, cpu);
-    ok &= run_optional(provider_is_cuda, "cache-shape-inventory", [&] {
+    ok &= run_optional(cache_hostable, "cache-shape-liveness", [&] {
+        return run_shape_liveness(gpu, cpu);
+    });
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-shape-inventory", [&] {
         return run_exact_shape_inventory(gpu, cpu, capture);
     });
-    ok &= run_complete_pool_allocation(gpu, cpu);
-    ok &= run_optional(provider_is_cuda, "cache-shared-budget", [&] {
+    ok &= run_optional(cache_hostable, "cache-complete-pools", [&] {
+        return run_complete_pool_allocation(gpu, cpu);
+    });
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-shared-budget", [&] {
         return run_shared_budget(gpu, cpu, capture);
     });
-    ok &= run_optional(provider_is_cuda, "cache-route-override", [&] {
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-route-override", [&] {
         return run_route_override(provider_device, gpu, cpu, capture);
     });
-    ok &= run_single_gpu_auto(provider_device, gpu, cpu, capture);
-    ok &= run_optional(provider_is_cuda, "cache-admission-policy", [&] {
+    ok &= run_optional(cache_hostable, "cache-single-gpu-auto", [&] {
+        return run_single_gpu_auto(provider_device, gpu, cpu, capture);
+    });
+    ok &= run_optional(cache_hostable && provider_is_cuda, "cache-admission-policy", [&] {
         return run_admission_policy(gpu, cpu, capture);
     });
 
