@@ -840,6 +840,12 @@ void process_shaders() {
         if (tname == "q4_0") {
             string_to_spv("mul_mat_vec_id_q4_0_64_f32", "mul_mat_vec_id_q4_0_64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_Q4_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
+        if (tname == "iq1_s") {
+            string_to_spv("mul_mat_vec_id_iq1_s64_f32", "mul_mat_vec_id_iq1_s64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ1_S", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "iq1_m") {
+            string_to_spv("mul_mat_vec_id_iq1_m64_f32", "mul_mat_vec_id_iq1_m64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ1_M", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
 
         // Wave64-specialized plain matvec for q3_K (see mul_mat_vec_q3_k64.comp):
         // consecutive value runs per thread, coalesced dwordx4 B loads shared by

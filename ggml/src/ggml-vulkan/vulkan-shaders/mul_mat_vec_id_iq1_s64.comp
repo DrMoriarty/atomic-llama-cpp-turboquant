@@ -1,0 +1,141 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// grid is read from iq1s_grid_gpu_const directly, the u16 LDS copy is not needed
+#define IQ1_NO_GRID_U16_LDS
+#define NEEDS_IQ1S_GRID_GPU
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Wave64-specialized iq1_s MUL_MAT_ID matvec.
+//
+// iq1_s value layout (dequantize_row_iq1_s): value v of a 256-value block
+// reads grid entry qs[v/8] | (3-bit high bits of qh[v/32] at 3*((v/8)%4)) and
+// decodes to dl * (signed 2-bit field at bit 2*(v%8) + delta), where dl =
+// d * (2*((qh[v/32] >> 12) & 7) + 1) and the delta sign is bit 15 of the same
+// qh word. dl and delta are constant per 32-value group, so every thread
+// owns a run of 32 consecutive values (one full 32-value group):
+// - B is read with coalesced dwordx4 loads,
+// - qs and qh come from aligned u16 windows per thread,
+// - the grid is read from iq1s_grid_gpu_const directly (nibble = grid code
+//   + 1, so a value contributes bv * n + bv * (delta - 1) and no signed
+//   shifts are needed; no LDS table copy).
+// One wave64 subgroup per workgroup.
+
+void compute_outputs(const uint32_t first_row) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 8 threads per 256-value block, 8 blocks per iteration
+    const uint it_size = gl_WorkGroupSize.x / 8;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ix = tid / 8;
+    const uint t = tid % 8;
+
+    FLOAT_TYPE temp[NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_it = (num_blocks_per_row + it_size - 1) / it_size;
+
+    for (uint it = 0; it < num_it; ++it) {
+        const uint i = it * it_size + ix;
+        if (i >= num_blocks_per_row) {
+            continue;
+        }
+
+        const uint b_idx = (b_offset + i * QUANT_K + t * 32) / 4;
+
+        vec4 bv[8];
+        [[unroll]] for (uint c = 0; c < 8; ++c) {
+            bv[c] = vec4(data_b_v4[b_idx + c]);
+        }
+
+        // b sum of the whole run: identical for all rows
+        const FLOAT_TYPE bs = FLOAT_TYPE(bv[0].x + bv[0].y + bv[0].z + bv[0].w +
+                                         bv[1].x + bv[1].y + bv[1].z + bv[1].w +
+                                         bv[2].x + bv[2].y + bv[2].z + bv[2].w +
+                                         bv[3].x + bv[3].y + bv[3].z + bv[3].w +
+                                         bv[4].x + bv[4].y + bv[4].z + bv[4].w +
+                                         bv[5].x + bv[5].y + bv[5].z + bv[5].w +
+                                         bv[6].x + bv[6].y + bv[6].z + bv[6].w +
+                                         bv[7].x + bv[7].y + bv[7].z + bv[7].w);
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+            // the run covers 32-group t: qh[t] holds the 3-bit high index of
+            // group 4t+j at bit 3*j, the multiplier at bits 12..14 and the
+            // delta sign at bit 15
+            const uint qh = uint(data_a_packed16[ib].qh[t]);
+            const FLOAT_TYPE dl = FLOAT_TYPE(data_a_packed16[ib].d) *
+                FLOAT_TYPE(2u * ((qh >> 12u) & 7u) + 1u);
+            const FLOAT_TYPE delta = (qh & 0x8000u) != 0u ? FLOAT_TYPE(-IQ1S_DELTA) : FLOAT_TYPE(IQ1S_DELTA);
+
+            const uint32_t W0 = uint32_t(data_a_packed16[ib].qs[2 * t]);
+            const uint32_t W1 = uint32_t(data_a_packed16[ib].qs[2 * t + 1]);
+            const uint e0 = iq1s_grid_gpu_const[(W0 & 0xFFu) | (((qh >> 0u) & 7u) << 8)];
+            const uint e1 = iq1s_grid_gpu_const[((W0 >> 8) & 0xFFu) | (((qh >> 3u) & 7u) << 8)];
+            const uint e2 = iq1s_grid_gpu_const[(W1 & 0xFFu) | (((qh >> 6u) & 7u) << 8)];
+            const uint e3 = iq1s_grid_gpu_const[((W1 >> 8) & 0xFFu) | (((qh >> 9u) & 7u) << 8)];
+
+            // group j values j*8..j*8+7 come from e_j; the nibble is the
+            // grid code biased by +1 (codes are in {-1, 0, 1})
+            const vec4 nv0a = vec4(unpack8((e0 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv0b = vec4(unpack8((e0 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv1a = vec4(unpack8((e1 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv1b = vec4(unpack8((e1 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv2a = vec4(unpack8((e2 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv2b = vec4(unpack8((e2 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv3a = vec4(unpack8((e3 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv3b = vec4(unpack8((e3 >> 4) & 0x0F0F0F0Fu));
+
+            // one dl and one delta per run: value = dl * (code + delta)
+            // with code = nibble - 1
+            const FLOAT_TYPE dot0 = FLOAT_TYPE(dot(bv[0], nv0a) + dot(bv[1], nv0b));
+            const FLOAT_TYPE dot1 = FLOAT_TYPE(dot(bv[2], nv1a) + dot(bv[3], nv1b));
+            const FLOAT_TYPE dot2 = FLOAT_TYPE(dot(bv[4], nv2a) + dot(bv[5], nv2b));
+            const FLOAT_TYPE dot3 = FLOAT_TYPE(dot(bv[6], nv3a) + dot(bv[7], nv3b));
+            temp[n] = fma(dl, dot0 + dot1 + dot2 + dot3 + (delta - FLOAT_TYPE(1)) * bs, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                temp[n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+            }
+            data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row);
+}

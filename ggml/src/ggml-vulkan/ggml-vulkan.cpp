@@ -5479,7 +5479,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // files): consecutive value runs per thread, coalesced dwordx4 B loads and
     // a local scale decode without shared memory. Other types keep the default
     // mapping. Rows per workgroup per type measured in-model on the RX 580:
-    // q2_K 5, q4_0 4 (q3_K 8, q5_0 4 from the earlier sweep).
+    // q2_K 5, q4_0 4, iq1_s 8, iq1_m 8 (q3_K 8, q5_0 4 from the earlier sweep).
     if (use_subgroups && device->subgroup_size == 64) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k64_f32",
             mul_mat_vec_id_q3_k64_f32_len, mul_mat_vec_id_q3_k64_f32_data,
@@ -5493,6 +5493,12 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q4_0], "mul_mat_vec_id_q4_0_64_f32",
             mul_mat_vec_id_q4_0_64_f32_len, mul_mat_vec_id_q4_0_64_f32_data,
             "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s64_f32",
+            mul_mat_vec_id_iq1_s64_f32_len, mul_mat_vec_id_iq1_s64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m64_f32",
+            mul_mat_vec_id_iq1_m64_f32_len, mul_mat_vec_id_iq1_m64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
     }
 
     // Wave64 plain matvec mapping for single-token decode (one wave64 subgroup

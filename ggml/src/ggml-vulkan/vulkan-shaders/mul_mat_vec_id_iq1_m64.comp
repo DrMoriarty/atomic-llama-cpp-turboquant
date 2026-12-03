@@ -1,0 +1,174 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+// grid is read from iq1s_grid_gpu_const directly, the u16 LDS copy is not needed
+#define IQ1_NO_GRID_U16_LDS
+#define NEEDS_IQ1S_GRID_GPU
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Wave64-specialized iq1_m MUL_MAT_ID matvec.
+//
+// iq1_m value layout (dequantize_row_iq1_m): value v of a 256-value block
+// reads grid entry qs[v/8] | ((qh_nibble & 7) << 8), where the qh byte at
+// v/16 holds the two nibbles for the two 8-value halves (bit 3 gives the
+// delta sign), and decodes to dl * (signed 2-bit field at bit 2*(v%8) +
+// delta). The multiplier dl = d * (2*f + 1) is constant per 32-value group:
+// f comes from scales[v/64] at bit 6*((v/32)%2) + 3*((v%16) >= 8), and d is
+// the f16 assembled from the top nibbles of the four scale words. Every
+// thread owns a run of 32 consecutive values (one full 32-value group), so
+// - B is read with coalesced dwordx4 loads,
+// - qs, qh and scales come from aligned u32 words per thread (the 56-byte
+//   block is 4-byte aligned),
+// - the grid is read from iq1s_grid_gpu_const directly (nibble = grid code
+//   + 1, so a value contributes bv * n + bv * (delta - 1) and no signed
+//   shifts are needed; no LDS table copy).
+// One wave64 subgroup per workgroup.
+
+void compute_outputs(const uint32_t first_row) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+
+    // 8 threads per 256-value block, 8 blocks per iteration
+    const uint it_size = gl_WorkGroupSize.x / 8;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ix = tid / 8;
+    const uint t = tid % 8;
+
+    FLOAT_TYPE temp[NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_it = (num_blocks_per_row + it_size - 1) / it_size;
+
+    for (uint it = 0; it < num_it; ++it) {
+        const uint i = it * it_size + ix;
+        if (i >= num_blocks_per_row) {
+            continue;
+        }
+
+        const uint b_idx = (b_offset + i * QUANT_K + t * 32) / 4;
+
+        vec4 bv[8];
+        [[unroll]] for (uint c = 0; c < 8; ++c) {
+            bv[c] = vec4(data_b_v4[b_idx + c]);
+        }
+
+        // b sums per 8-value half-run: identical for all rows
+        const FLOAT_TYPE bs0 = FLOAT_TYPE(bv[0].x + bv[0].y + bv[0].z + bv[0].w +
+                                          bv[1].x + bv[1].y + bv[1].z + bv[1].w);
+        const FLOAT_TYPE bs1 = FLOAT_TYPE(bv[2].x + bv[2].y + bv[2].z + bv[2].w +
+                                          bv[3].x + bv[3].y + bv[3].z + bv[3].w);
+        const FLOAT_TYPE bs2 = FLOAT_TYPE(bv[4].x + bv[4].y + bv[4].z + bv[4].w +
+                                          bv[5].x + bv[5].y + bv[5].z + bv[5].w);
+        const FLOAT_TYPE bs3 = FLOAT_TYPE(bv[6].x + bv[6].y + bv[6].z + bv[6].w +
+                                          bv[7].x + bv[7].y + bv[7].z + bv[7].w);
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + i;
+            // the run covers groups 4t..4t+3: qh bytes 2t (low nibbles of
+            // groups 4t, 4t+1) and 2t+1 (groups 4t+2, 4t+3). The 56-byte
+            // iq1_m block is 4-byte aligned, so the whole run is read with
+            // u32 loads: one qs word, one qh word and the scales as u32vec2
+            const uint32_t qs32 = data_a_packed32[ib].qs[t];
+            const uint32_t W0 = qs32 & 0xFFFFu;
+            const uint32_t W1 = qs32 >> 16u;
+            const uint qh32 = data_a_packed32[ib].qh[t / 2];
+            const uint qh16 = (t % 2u) == 0u ? (qh32 & 0xFFFFu) : (qh32 >> 16u);
+            const uint qh_lo = qh16 & 0xFFu;
+            const uint qh_hi = qh16 >> 8;
+            const uint nib0 = qh_lo & 0xFu;
+            const uint nib1 = qh_lo >> 4;
+            const uint nib2 = qh_hi & 0xFu;
+            const uint nib3 = qh_hi >> 4;
+
+            const uint e0 = iq1s_grid_gpu_const[(W0 & 0xFFu) | ((nib0 & 7u) << 8)];
+            const uint e1 = iq1s_grid_gpu_const[((W0 >> 8) & 0xFFu) | ((nib1 & 7u) << 8)];
+            const uint e2 = iq1s_grid_gpu_const[(W1 & 0xFFu) | ((nib2 & 7u) << 8)];
+            const uint e3 = iq1s_grid_gpu_const[((W1 >> 8) & 0xFFu) | ((nib3 & 7u) << 8)];
+
+            // group j values j*8..j*8+7 come from e_j; the nibble is the
+            // grid code biased by +1 (codes are in {-1, 0, 1})
+            // values 0..7 of the run come from e0, 8..15 from e1; the nibble
+            // is the grid code biased by +1 (codes are in {-1, 0, 1})
+            const vec4 nv0a = vec4(unpack8((e0 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv0b = vec4(unpack8((e0 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv1a = vec4(unpack8((e1 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv1b = vec4(unpack8((e1 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv2a = vec4(unpack8((e2 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv2b = vec4(unpack8((e2 >> 4) & 0x0F0F0F0Fu));
+            const vec4 nv3a = vec4(unpack8((e3 >> 0) & 0x0F0F0F0Fu));
+            const vec4 nv3b = vec4(unpack8((e3 >> 4) & 0x0F0F0F0Fu));
+
+            const u32vec2 sc = data_a_packed32[ib].scales;
+            const uint s0 = sc.x;
+            const uint s1 = sc.y;
+            const uint sc0 = s0 & 0xFFFFu;
+            const uint sc1 = s0 >> 16u;
+            const uint sc2 = s1 & 0xFFFFu;
+            const uint sc3 = s1 >> 16u;
+            // the run sits in 32-group t: dl01 uses the scale field at
+            // 6*(t%2), dl23 at 6*(t%2)+3 of scales[t/2]
+            const uint scw = t < 2u ? sc0 : t < 4u ? sc1 : t < 6u ? sc2 : sc3;
+            const float d = unpackHalf2x16((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                           ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u)).x;
+            const uint sc_shift = 6u * (t % 2u);
+            const FLOAT_TYPE dl01 = FLOAT_TYPE(d) * FLOAT_TYPE(2u * ((scw >> sc_shift) & 7u) + 1u);
+            const FLOAT_TYPE dl23 = FLOAT_TYPE(d) * FLOAT_TYPE(2u * ((scw >> (sc_shift + 3u)) & 7u) + 1u);
+
+            const FLOAT_TYPE delta0 = (nib0 & 8u) != 0u ? FLOAT_TYPE(-IQ1M_DELTA) : FLOAT_TYPE(IQ1M_DELTA);
+            const FLOAT_TYPE delta1 = (nib1 & 8u) != 0u ? FLOAT_TYPE(-IQ1M_DELTA) : FLOAT_TYPE(IQ1M_DELTA);
+            const FLOAT_TYPE delta2 = (nib2 & 8u) != 0u ? FLOAT_TYPE(-IQ1M_DELTA) : FLOAT_TYPE(IQ1M_DELTA);
+            const FLOAT_TYPE delta3 = (nib3 & 8u) != 0u ? FLOAT_TYPE(-IQ1M_DELTA) : FLOAT_TYPE(IQ1M_DELTA);
+
+            // each group has its own delta sign, so keep its dot and b-sum
+            // separate: value = dl * (code + delta), code = nibble - 1, and
+            const FLOAT_TYPE dot0 = FLOAT_TYPE(dot(bv[0], nv0a) + dot(bv[1], nv0b));
+            const FLOAT_TYPE dot1 = FLOAT_TYPE(dot(bv[2], nv1a) + dot(bv[3], nv1b));
+            const FLOAT_TYPE dot2 = FLOAT_TYPE(dot(bv[4], nv2a) + dot(bv[5], nv2b));
+            const FLOAT_TYPE dot3 = FLOAT_TYPE(dot(bv[6], nv3a) + dot(bv[7], nv3b));
+            temp[n] = fma(dl01, dot0 + (delta0 - FLOAT_TYPE(1)) * bs0 + dot1 + (delta1 - FLOAT_TYPE(1)) * bs1, temp[n]);
+            temp[n] = fma(dl23, dot2 + (delta2 - FLOAT_TYPE(1)) * bs2 + dot3 + (delta3 - FLOAT_TYPE(1)) * bs3, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                temp[n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+            }
+            data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row);
+}

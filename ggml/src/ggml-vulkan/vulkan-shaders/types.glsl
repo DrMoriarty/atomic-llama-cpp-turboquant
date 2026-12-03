@@ -471,7 +471,7 @@ struct block_iq1_m_packed16 {
 struct block_iq1_m_packed32 {
     uint32_t qs[QUANT_K_IQ1_M/8/4];
     uint32_t qh[QUANT_K_IQ1_M/16/4];
-    uint32_t scales[QUANT_K_IQ1_M/64/2];
+    u32vec2 scales;
 };
 
 struct block_iq1_m_packed64 {
@@ -895,7 +895,9 @@ const uint32_t[2048] iq1s_grid_gpu_const = {
 };
 #endif
 
+#if !defined(IQ1_NO_GRID_U16_LDS)
 shared uint16_t iq1s_grid[2048];
+#endif
 #if defined(NEEDS_IQ1S_GRID_GPU)
 shared uint32_t iq1s_grid_gpu[2048];
 #endif
@@ -904,6 +906,7 @@ shared uint32_t iq1s_grid_gpu[2048];
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
+#if !defined(IQ1_NO_GRID_U16_LDS)
     [[unroll]] for (uint i = 0; i < iq1s_grid_const.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (iq1s_grid_const.length() % wgsize.x == 0 || idx < iq1s_grid_const.length()) {
@@ -912,6 +915,7 @@ void init_iq_shmem(uvec3 wgsize)
             iq1s_grid[2*idx+1] = g.y;
         }
     }
+#endif
 #if defined(NEEDS_IQ1S_GRID_GPU)
     [[unroll]] for (uint i = 0; i < iq1s_grid_gpu_const.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
