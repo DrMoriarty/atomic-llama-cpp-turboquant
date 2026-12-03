@@ -10,6 +10,7 @@
 #include <array>
 #include <cassert>
 #include <cinttypes>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -481,6 +482,108 @@ common_device_memory_data_vec common_get_device_memory_data_with_parent(
         ret[i].compute = impl[i].mb.compute;
     }
     return ret;
+}
+
+// probe-load the model metadata only (no allocation, no tensor data) and return the
+// routed expert tensor inventory, same as the MoE cache fit uses
+static std::vector<llama_moe_tensor_info> common_moe_tensor_inventory(const char * path_model) {
+    llama_model_params mparams = llama_model_default_params();
+    mparams.no_alloc  = true;
+    mparams.load_mode = LLAMA_LOAD_MODE_NONE;
+
+    llama_model_ptr model(llama_model_load_from_file(path_model, mparams));
+    if (model == nullptr) {
+        throw std::runtime_error(string_format("failed to load model '%s'", path_model));
+    }
+
+    const size_t count = llama_model_get_moe_tensor_info(model.get(), nullptr, 0);
+    std::vector<llama_moe_tensor_info> tensors(count);
+    if (count > 0) {
+        const size_t written = llama_model_get_moe_tensor_info(model.get(), tensors.data(), tensors.size());
+        GGML_ASSERT(written == count);
+    }
+    return tensors;
+}
+
+void common_n_cpu_moe_apply(
+         int32_t * n_cpu_moe,
+         const char * path_model,
+    std::vector<llama_model_tensor_buft_override> & overrides,
+             std::list<std::string> & pattern_storage) {
+    if (!n_cpu_moe || *n_cpu_moe <= 0) {
+        return;
+    }
+    const int n_requested = *n_cpu_moe;
+
+    std::vector<llama_moe_tensor_info> tensors;
+    {
+        // hide the probe-load chatter, the real load prints it again
+        common_fit_logger_guard logger_guard(GGML_LOG_LEVEL_ERROR);
+        try {
+            tensors = common_moe_tensor_inventory(path_model);
+        } catch (const std::exception & e) {
+            // do not turn a load error into a hard error here, the real load reports it
+            LOG_WRN("%s: failed to probe-load '%s' (%s), -ncmoe %d is skipped\n",
+                    __func__, path_model, e.what(), n_requested);
+            return;
+        }
+    }
+
+    // per-layer routed-expert bytes from tensor metadata
+    std::map<int64_t, int64_t> layer_bytes;
+    for (const llama_moe_tensor_info & tensor : tensors) {
+        if (tensor.layer < 0 || tensor.n_expert <= 0 || tensor.expert_size == 0 ||
+            tensor.n_expert > (int64_t)(INT64_MAX / (int64_t)tensor.expert_size)) {
+            continue;
+        }
+        layer_bytes[tensor.layer] += (int64_t)tensor.n_expert * (int64_t)tensor.expert_size;
+    }
+    if (layer_bytes.empty()) {
+        LOG_WRN("%s: model has no routed expert weights, -ncmoe %d is ignored\n", __func__, n_requested);
+        *n_cpu_moe = 0;
+        return;
+    }
+
+    // stable sort by descending footprint, ties keep ascending layer index
+    std::vector<int> order;
+    order.reserve(layer_bytes.size());
+    for (const auto & entry : layer_bytes) {
+        order.push_back((int)entry.first);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return layer_bytes.at(a) != layer_bytes.at(b) ? layer_bytes.at(a) > layer_bytes.at(b) : a < b;
+    });
+
+    // user overrides from -ot/-cmoe keep their parse order, the resolved entries fill the
+    // null padding that the arg parser appends up to llama_max_tensor_buft_overrides()
+    const size_t ntbo = llama_max_tensor_buft_overrides();
+    if (overrides.size() < ntbo) {
+        overrides.resize(ntbo, {nullptr, nullptr});
+    }
+    size_t pos = 0;
+    while (pos < overrides.size() && overrides[pos].pattern != nullptr) {
+        pos++;
+    }
+    if (pos + 1 >= overrides.size()) {
+        LOG_WRN("%s: tensor buffer override list is full, -ncmoe %d is ignored\n", __func__, n_requested);
+        *n_cpu_moe = 0;
+        return;
+    }
+    int n_layers = std::min<int>(n_requested, (int)order.size());
+    if (pos + 1 + n_layers > overrides.size()) {
+        n_layers = (int)(overrides.size() - 1 - pos);
+        LOG_WRN("%s: tensor buffer override list only fits %d layers, -ncmoe %d was reduced\n", __func__, n_layers, n_requested);
+    }
+
+    std::string layer_desc;
+    for (int i = 0; i < n_layers; i++) {
+        pattern_storage.push_back(llm_ffn_exps_block_regex(order[i]));
+        overrides[pos + i] = {pattern_storage.back().c_str(), ggml_backend_cpu_buffer_type()};
+        layer_desc += string_format("%sblk.%d (%.1f MiB)", i > 0 ? ", " : "", order[i], layer_bytes.at(order[i]) / (1024.0 * 1024.0));
+    }
+    LOG_INF("%s: keeping the %d largest expert layers in the CPU: %s\n", __func__, n_layers, layer_desc.c_str());
+
+    *n_cpu_moe = 0;
 }
 
 static void common_params_fit_impl(

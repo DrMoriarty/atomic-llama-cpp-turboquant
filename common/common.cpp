@@ -1239,6 +1239,10 @@ struct common_init_result::impl {
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    // resolve -ncmoe against the model metadata before anything reads the overrides
+    common_n_cpu_moe_apply(&params.n_cpu_moe, params.model.path.c_str(),
+            params.tensor_buft_overrides, params.tensor_buft_pattern_storage);
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 

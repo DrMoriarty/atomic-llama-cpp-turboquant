@@ -1,5 +1,6 @@
 #include "arg.h"
 #include "common.h"
+#include "fit.h"
 #include "log.h"
 #include "llama.h"
 
@@ -42,6 +43,9 @@ int llama_batched_bench(int argc, char ** argv) {
     llama_numa_init(params.numa);
 
     // initialize the model
+
+    common_n_cpu_moe_apply(&params.n_cpu_moe, params.model.path.c_str(),
+            params.tensor_buft_overrides, params.tensor_buft_pattern_storage);
 
     llama_model_params model_params = common_model_params_to_llama(params);
 

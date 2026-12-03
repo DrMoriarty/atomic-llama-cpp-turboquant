@@ -13,6 +13,7 @@
 #include <iterator>
 #include <map>
 #include <numeric>
+#include <list>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1409,7 +1410,7 @@ struct cmd_params_instance {
             }
         } else {
             static std::vector<llama_model_tensor_buft_override> merged;
-            static std::vector<std::string> patterns;
+            static std::list<std::string> patterns;
 
             merged.clear();
             patterns.clear();
@@ -1421,14 +1422,9 @@ struct cmd_params_instance {
             }
             merged.insert(merged.end(), first, last);
 
-            patterns.reserve((size_t) n_cpu_moe);
-            merged.reserve(merged.size() + (size_t) n_cpu_moe + 1);
-
-            for (int i = 0; i < n_cpu_moe; ++i) {
-                patterns.push_back(llm_ffn_exps_block_regex(i));
-                merged.push_back({ patterns.back().c_str(),
-                                ggml_backend_cpu_buffer_type() });
-            }
+            // resolve the N largest expert layers from the model metadata
+            int n_moe = n_cpu_moe;
+            common_n_cpu_moe_apply(&n_moe, model.c_str(), merged, patterns);
 
             merged.push_back({ nullptr, nullptr });
 

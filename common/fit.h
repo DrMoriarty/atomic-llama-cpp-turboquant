@@ -4,12 +4,24 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <list>
 #include <string>
 #include <vector>
 
 struct common_moe_cache_params;
 
 const char * common_moe_cache_tensor_override_pattern();
+
+// resolve -ncmoe into per-block buffer overrides: probe-load the model metadata and offload
+// the N routed-expert layers with the largest footprint (n_expert * expert_size) to the CPU,
+// stable-sorted by footprint descending so ties keep ascending layer order (same-size models
+// keep the old first-N behavior). *n_cpu_moe is reset to 0 once resolved, making this
+// idempotent for repeated conversions of the same params.
+void common_n_cpu_moe_apply(
+         int32_t * n_cpu_moe,
+         const char * path_model,
+    std::vector<llama_model_tensor_buft_override> & overrides,
+             std::list<std::string> & pattern_storage);
 
 struct common_moe_cache_fit_device_input {
     int physical_device = -1;
