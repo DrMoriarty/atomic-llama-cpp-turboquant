@@ -5480,6 +5480,15 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // a local scale decode without shared memory. Other types keep the default
     // mapping. Rows per workgroup per type measured in-model on the RX 580:
     // q2_K 5, q4_0 4, iq1_s 8, iq1_m 8 (q3_K 8, q5_0 4 from the earlier sweep).
+    // iq2_s/iq2_xs/iq2_xxs got the same sweep (16-value runs per thread, rows
+    // 1..16 on the Mellum2 shared-expert id shape m=896 k=2304 n_expert=64) and
+    // never beat the stock shader: the stock iq2 mapping already runs a
+    // 64-thread workgroup with 16 threads per 256-value block and NUM_ROWS=8,
+    // and both run-per-thread variants that reuse B across rows (64 VGPRs of
+    // B live) and the register-light one that reloads B per row landed 5-15%
+    // behind the stock shader in interleaved in-model A/B runs (best wave64
+    // 78.0 us/call vs stock 74.2 us/call). These types keep the stock mapping
+    // (no entry below).
     if (use_subgroups && device->subgroup_size == 64) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_id_q3_k64_f32",
             mul_mat_vec_id_q3_k64_f32_len, mul_mat_vec_id_q3_k64_f32_data,
