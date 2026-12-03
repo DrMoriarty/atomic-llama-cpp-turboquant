@@ -846,6 +846,12 @@ void process_shaders() {
         if (tname == "iq1_m") {
             string_to_spv("mul_mat_vec_id_iq1_m64_f32", "mul_mat_vec_id_iq1_m64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ1_M", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
+        if (tname == "iq4_nl") {
+            string_to_spv("mul_mat_vec_id_iq4_nl64_f32", "mul_mat_vec_id_iq4_nl64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ4_NL", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "iq4_xs") {
+            string_to_spv("mul_mat_vec_id_iq4_xs64_f32", "mul_mat_vec_id_iq4_xs64.comp", merge_maps(base_dict, {{"MUL_MAT_ID", "1"}, {"DATA_A_IQ4_XS", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
 
         // Wave64-specialized plain matvec for q3_K (see mul_mat_vec_q3_k64.comp):
         // consecutive value runs per thread, coalesced dwordx4 B loads shared by
@@ -862,6 +868,19 @@ void process_shaders() {
         // f32 activations, single column, subgroup-size-64 devices only.
         if (tname == "iq3_s") {
             string_to_spv("mul_mat_vec_iq3_s64_f32", "mul_mat_vec_iq3_s64.comp", merge_maps(base_dict, {{"DATA_A_IQ3_S", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
+        // Wave64-specialized plain matvec for iq4_nl/iq4_xs (see
+        // mul_mat_vec_iq4_nl64.comp and mul_mat_vec_iq4_xs64.comp):
+        // consecutive value runs per thread, coalesced vec4 B loads shared by
+        // all rows of the workgroup, byte-wide kvalues table in shared memory,
+        // local scale decode. f32 activations, single column, subgroup-size-64
+        // devices only.
+        if (tname == "iq4_nl") {
+            string_to_spv("mul_mat_vec_iq4_nl64_f32", "mul_mat_vec_iq4_nl64.comp", merge_maps(base_dict, {{"DATA_A_IQ4_NL", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+        if (tname == "iq4_xs") {
+            string_to_spv("mul_mat_vec_iq4_xs64_f32", "mul_mat_vec_iq4_xs64.comp", merge_maps(base_dict, {{"DATA_A_IQ4_XS", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
         // Dequant shaders

@@ -1,0 +1,162 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// raw u16 view of the weight buffer (same binding 0 as data_a): the fp16 block
+// scale is converted from its bits via unpackHalf2x16, which is cheaper than
+// both the float16_t conversion and a manual bit decode on GCN4
+layout (binding = 0) readonly buffer A_U16 {uint16_t data_a_u16[];};
+
+// qs byte -> both nibble values of the 16-entry kvalues table, packed as two
+// f16 halves: one shared-memory lookup covers a whole qs byte
+shared uint32_t iq4nl_pairs[256];
+
+void init_iq4nl_shmem(uvec3 wgsize) {
+    for (uint i = gl_LocalInvocationIndex.x; i < 256u; i += wgsize.x) {
+        iq4nl_pairs[i] = packHalf2x16(vec2(FLOAT_TYPE(kvalues_iq4nl_const[i & 15]), FLOAT_TYPE(kvalues_iq4nl_const[i >> 4])));
+    }
+    barrier();
+}
+
+// Wave64-specialized iq4_xs MUL_MAT_ID matvec (decode path, f32 activations).
+//
+// Same value layout as mul_mat_vec_iq4_nl64.comp, but each 32-value chunk of
+// the 256-value block has its own 5-bit scale: byte j of the chunk holds
+// values j (low nibble) and j+16 (high nibble), and the chunk scale is
+// sl - 32, with sl built from a scales_l nibble plus 2 scales_h bits.
+// Every thread owns chunk qs bytes 8t..8t+7 (t = thread within chunk,
+// 2 threads per chunk), i.e. the value runs 8t..8t+7 and 8t+16..8t+23. So
+// - B is read with coalesced vec4 loads once per chunk, shared by all rows
+//   of the workgroup,
+// - A comes from 2 u32 loads, the chunk scale and the fp16 d per row and
+//   chunk,
+// - the two nibbles of a qs byte decode with a single shared lookup plus
+//   unpackHalf2x16,
+// - the chunk scale is decoded locally: no shuffles.
+// One wave64 subgroup per workgroup. The fused MUL_MAT_ID_MUL / MUL_MAT_ID
+// ADD_ID tails (expert scales and biases) are applied exactly like the id
+// reference shaders' reduce_result.
+
+FLOAT_TYPE temp[NUM_ROWS];
+
+void compute_outputs(const uint32_t first_row) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint num_chunks_per_row = p.ncols / 32;
+
+    // 2 threads per 32-value chunk
+    const uint it_size = gl_WorkGroupSize.x / 2;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ix = tid / 2;
+    const uint t = tid % 2;
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_it = (num_chunks_per_row + it_size - 1) / it_size;
+
+    for (uint it = 0; it < num_it; ++it) {
+        const uint c = it * it_size + ix;
+        if (c >= num_chunks_per_row) {
+            continue;
+        }
+
+        // B slice of this thread's 16 values, shared by all rows
+        const uint b_idx = (b_offset + c * 32 + t * 8) / 4;
+        vec4 b0 = vec4(data_b_v4[b_idx + 0]);
+        vec4 b1 = vec4(data_b_v4[b_idx + 1]);
+        vec4 b2 = vec4(data_b_v4[b_idx + 4]);
+        vec4 b3 = vec4(data_b_v4[b_idx + 5]);
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            const uint ib = a_offset + (first_row + n) * num_blocks_per_row + c / 8;
+            const uint ci = c % 8; // chunk within the 256-value block
+            // chunk ci: qs field u16 windows 8ci + 4t, scales_l field u16 ci/4, scales_h u16 1
+            const uint32_t q0 = uint32_t(data_a_packed16[ib].qs[8 * ci + 4 * t + 0]) |
+                                (uint32_t(data_a_packed16[ib].qs[8 * ci + 4 * t + 1]) << 16);
+            const uint32_t q1 = uint32_t(data_a_packed16[ib].qs[8 * ci + 4 * t + 2]) |
+                                (uint32_t(data_a_packed16[ib].qs[8 * ci + 4 * t + 3]) << 16);
+            const uint32_t sl16 = uint32_t(data_a_packed16[ib].scales_l[ci / 4]);
+            const uint32_t sh16 = uint32_t(data_a_packed16[ib].scales_h);
+            const uint32_t ls = ((sl16 >> (4 * (ci & 1) + 8 * ((ci / 2) & 1))) & 0xF) | (((sh16 >> (2 * ci)) & 3) << 4);
+            const FLOAT_TYPE d = unpackHalf2x16(uint32_t(data_a_u16[68 * ib])).x; // d is the first u16 of the 136-byte block
+            const FLOAT_TYPE dl = d * (FLOAT_TYPE(int(ls)) - FLOAT_TYPE(32));
+
+            const uvec4 q0b = unpack8(q0);
+            const uvec4 q1b = unpack8(q1);
+
+            const vec2 v00 = unpackHalf2x16(iq4nl_pairs[q0b.x]);
+            const vec2 v01 = unpackHalf2x16(iq4nl_pairs[q0b.y]);
+            const vec2 v02 = unpackHalf2x16(iq4nl_pairs[q0b.z]);
+            const vec2 v03 = unpackHalf2x16(iq4nl_pairs[q0b.w]);
+            const vec2 v10 = unpackHalf2x16(iq4nl_pairs[q1b.x]);
+            const vec2 v11 = unpackHalf2x16(iq4nl_pairs[q1b.y]);
+            const vec2 v12 = unpackHalf2x16(iq4nl_pairs[q1b.z]);
+            const vec2 v13 = unpackHalf2x16(iq4nl_pairs[q1b.w]);
+
+            // low nibbles pair with B run 8t..8t+7, high nibbles with 8t+16..8t+23
+            FLOAT_TYPE dot = FLOAT_TYPE(0);
+            dot = fma(FLOAT_TYPE(v00.x), b0.x, dot);
+            dot = fma(FLOAT_TYPE(v01.x), b0.y, dot);
+            dot = fma(FLOAT_TYPE(v02.x), b0.z, dot);
+            dot = fma(FLOAT_TYPE(v03.x), b0.w, dot);
+            dot = fma(FLOAT_TYPE(v10.x), b1.x, dot);
+            dot = fma(FLOAT_TYPE(v11.x), b1.y, dot);
+            dot = fma(FLOAT_TYPE(v12.x), b1.z, dot);
+            dot = fma(FLOAT_TYPE(v13.x), b1.w, dot);
+            dot = fma(FLOAT_TYPE(v00.y), b2.x, dot);
+            dot = fma(FLOAT_TYPE(v01.y), b2.y, dot);
+            dot = fma(FLOAT_TYPE(v02.y), b2.z, dot);
+            dot = fma(FLOAT_TYPE(v03.y), b2.w, dot);
+            dot = fma(FLOAT_TYPE(v10.y), b3.x, dot);
+            dot = fma(FLOAT_TYPE(v11.y), b3.y, dot);
+            dot = fma(FLOAT_TYPE(v12.y), b3.z, dot);
+            dot = fma(FLOAT_TYPE(v13.y), b3.w, dot);
+            temp[n] = fma(dl, dot, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (first_row + n >= p.stride_d) {
+                continue;
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                temp[n] += FLOAT_TYPE(data_fuse0[expert_id * p.stride_d + first_row + n]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse0[expert_i0]);
+            }
+            if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
+                const uint expert_i0 = gl_GlobalInvocationID.y;
+                temp[n] *= FLOAT_TYPE(data_fuse1[expert_i0]);
+            }
+            data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    init_iq4nl_shmem(gl_WorkGroupSize);
+
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row);
+}

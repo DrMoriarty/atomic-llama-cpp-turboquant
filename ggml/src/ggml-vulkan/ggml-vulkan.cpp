@@ -5508,6 +5508,12 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m64_f32",
             mul_mat_vec_id_iq1_m64_f32_len, mul_mat_vec_id_iq1_m64_f32_data,
             "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_IQ4_NL], "mul_mat_vec_id_iq4_nl64_f32",
+            mul_mat_vec_id_iq4_nl64_f32_len, mul_mat_vec_id_iq4_nl64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_IQ4_XS], "mul_mat_vec_id_iq4_xs64_f32",
+            mul_mat_vec_id_iq4_xs64_f32_len, mul_mat_vec_id_iq4_xs64_f32_data,
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
     }
 
     // Wave64 plain matvec mapping for single-token decode (one wave64 subgroup
@@ -5539,6 +5545,14 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_IQ3_S], "mul_mat_vec_iq3_s64_f32",
             mul_mat_vec_iq3_s64_f32_len, mul_mat_vec_iq3_s64_f32_data,
+            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {64, 2}, 1, true, true, 64);
+
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_IQ4_NL], "mul_mat_vec_iq4_nl64_f32",
+            mul_mat_vec_iq4_nl64_f32_len, mul_mat_vec_iq4_nl64_f32_data,
+            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {64, 2}, 1, true, true, 64);
+
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_IQ4_XS], "mul_mat_vec_iq4_xs64_f32",
+            mul_mat_vec_iq4_xs64_f32_len, mul_mat_vec_iq4_xs64_f32_data,
             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {64, 2}, 1, true, true, 64);
     }
 
@@ -8067,9 +8081,19 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
     // Wave64 plain matvec override: per-type reworked pipelines for
     // subgroup-size-64 devices (creation in ggml_vk_load_shaders). The wave64
     // shaders are f32-B single-column only, so f16-B, q8_1 and multi-column
-    // cases keep the stock mapping.
+    // cases keep the stock mapping. The iq4_nl/iq4_xs wave64 shaders decode
+    // whole 32/256-value blocks and have no tail handling.
     if (b_type == GGML_TYPE_F32 && num_cols == 1 && ctx->device->subgroup_size == 64) {
-        vk_pipeline wave64_p = ctx->device->pipeline_dequant_mul_mat_vec64_f32[a_type];
+        vk_pipeline wave64_p = nullptr;
+        if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS) {
+            // 2-row wave64 layout: wins for latency-bound small/medium weights,
+            // loses ~1.5% on DRAM-bound weights (m >> k), so large m keeps the
+            // stock pipeline. Whole-block decode: k must divide evenly.
+            const bool div_ok = (a_type == GGML_TYPE_IQ4_NL) ? k % 32 == 0 : k % 256 == 0;
+            wave64_p = (m <= 8192 && div_ok) ? ctx->device->pipeline_dequant_mul_mat_vec64_f32[a_type] : nullptr;
+        } else {
+            wave64_p = ctx->device->pipeline_dequant_mul_mat_vec64_f32[a_type];
+        }
         if (wave64_p != nullptr) {
             return wave64_p;
         }
@@ -8289,8 +8313,17 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     // Wave64 mapping override: per-type reworked id matvec pipelines for
     // subgroup-size-64 devices (creation in ggml_vk_load_shaders). The
     // wave64 pipelines are f32-B only, so the q8_1 path must not use them.
+    // The iq4_nl/iq4_xs wave64 shaders decode whole 32/256-value blocks and
+    // have no tail handling.
     if (ctx->device->subgroup_size == 64) {
-        vk_pipeline wave64_p = ctx->device->pipeline_dequant_mul_mat_vec_id64_f32[a_type];
+        vk_pipeline wave64_p = nullptr;
+        if (a_type == GGML_TYPE_IQ4_NL || a_type == GGML_TYPE_IQ4_XS) {
+            // Whole-block decode: k must divide evenly.
+            const bool div_ok = (a_type == GGML_TYPE_IQ4_NL) ? k % 32 == 0 : k % 256 == 0;
+            wave64_p = div_ok ? ctx->device->pipeline_dequant_mul_mat_vec_id64_f32[a_type] : nullptr;
+        } else {
+            wave64_p = ctx->device->pipeline_dequant_mul_mat_vec_id64_f32[a_type];
+        }
         if (wave64_p != nullptr) {
             return wave64_p;
         }
