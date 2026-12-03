@@ -856,6 +856,14 @@ void process_shaders() {
             string_to_spv("mul_mat_vec_q3_k64_f32", "mul_mat_vec_q3_k64.comp", merge_maps(base_dict, {{"DATA_A_Q3_K", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
+        // Wave64-specialized plain matvec for iq3_s (see mul_mat_vec_iq3_s64.comp):
+        // 16 consecutive values per thread, coalesced vec4 B loads shared by all
+        // rows of the workgroup, grid table in shared memory, local scale decode.
+        // f32 activations, single column, subgroup-size-64 devices only.
+        if (tname == "iq3_s") {
+            string_to_spv("mul_mat_vec_iq3_s64_f32", "mul_mat_vec_iq3_s64.comp", merge_maps(base_dict, {{"DATA_A_IQ3_S", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
         // Dequant shaders
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));

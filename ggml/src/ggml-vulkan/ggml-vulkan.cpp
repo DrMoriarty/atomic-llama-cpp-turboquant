@@ -5511,9 +5511,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     // Wave64 plain matvec mapping for single-token decode (one wave64 subgroup
-    // per workgroup, dedicated *64.comp shaders). Only q3_K has a measured win
-    // on GCN wave64 (attn_q-sized matvecs, 25% faster than the stock shader);
-    // at m=512 it matches the stock mapping. q4_K and q5_K were swept at
+    // per workgroup, dedicated *64.comp shaders). q3_K and iq3_s have measured
+    // wins on GCN wave64 (attn_q-sized matvecs; q3_K 25% faster than the stock
+    // shader at m=4096, iq3_s 15% at m=4096 and 38% at m=512, rows=2);
+    // at m=512 q3_K matches the stock mapping. q4_K and q5_K were swept at
     // rows-per-workgroup 1..8 in-model on the RX 580 and never beat the stock
     // shader, so those types keep the stock pipeline (no entry below). q8_0 got
     // the same sweep on both paths (plain and id, 16-value runs per thread,
@@ -5535,6 +5536,10 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_Q3_K], "mul_mat_vec_q3_k64_f32",
             mul_mat_vec_q3_k64_f32_len, mul_mat_vec_q3_k64_f32_data,
             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {4, 1, 1}, {64, 4}, 1, true, true, 64);
+
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_IQ3_S], "mul_mat_vec_iq3_s64_f32",
+            mul_mat_vec_iq3_s64_f32_len, mul_mat_vec_iq3_s64_f32_data,
+            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {64, 2}, 1, true, true, 64);
     }
 
 #undef OCP_DMMV_DATA
