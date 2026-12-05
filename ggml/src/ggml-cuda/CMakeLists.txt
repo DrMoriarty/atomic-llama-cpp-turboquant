@@ -146,7 +146,12 @@ if (CUDAToolkit_FOUND)
             template-instances/fattn-vec-instance-turbo4_0-turbo3_0.cu
             template-instances/fattn-vec-instance-turbo3_0-turbo4_0.cu
             template-instances/fattn-vec-instance-turbo4_0-turbo2_0.cu
-            template-instances/fattn-vec-instance-turbo2_0-turbo4_0.cu)
+            template-instances/fattn-vec-instance-turbo2_0-turbo4_0.cu
+            template-instances/fattn-vec-instance-pq2_0m-pq2_0m.cu
+            template-instances/fattn-vec-instance-pq2_0m-q8_0.cu
+            template-instances/fattn-vec-instance-q8_0-pq2_0m.cu
+            template-instances/fattn-vec-instance-f16-pq2_0m.cu
+            template-instances/fattn-vec-instance-pq2_0m-f16.cu)
     endif()
 
     ggml_add_backend_library(ggml-cuda

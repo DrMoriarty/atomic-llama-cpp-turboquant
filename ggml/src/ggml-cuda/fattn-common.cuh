@@ -329,6 +329,46 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q8_0(
     return sum;
 }
 
+// PQ2_0M KQ dot product: dequantize K from block_pq2_0m (d, m, 2-bit codes), dot with Q q8_1.
+// One byte per thread iteration covers 4 consecutive elements, matching the q8_0 K walk.
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_pq2_0m(
+    const char * __restrict__ K_c, const void * __restrict__ Q_v, const int * __restrict__ Q_q8, const void * __restrict__ Q_ds_v) {
+
+    const block_pq2_0m * K_pq2_0m = (const block_pq2_0m *) K_c;
+    GGML_UNUSED(Q_v);
+
+    float sum = 0.0f;
+
+    constexpr int n_bytes = D/4; // 2 bits per element, 4 elements per byte
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < n_bytes; k_KQ_0 += nthreads) {
+        const int k_KQ = k_KQ_0 + (nthreads == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads);
+
+        const int ib  = k_KQ / (QK_PQ2_0 / 4);
+        const int iqs = k_KQ % (QK_PQ2_0 / 4);
+
+        const uint8_t byte = K_pq2_0m[ib].qs[iqs];
+        const int      c0  = byte & 0x03;
+        const int      c1  = (byte >> 2) & 0x03;
+        const int      c2  = (byte >> 4) & 0x03;
+        const int      c3  = (byte >> 6) & 0x03;
+
+        // dequant y = m + c*d: sum = d_Q * (m*sum_u + d*sum_c_u) for this 4-element group
+        const int c_byte = (c0 << 0) | (c1 << 8) | (c2 << 16) | (c3 << 24);
+        const int u      = Q_q8[k_KQ_0/nthreads];
+        const float Q_d  = ((const float2 *) Q_ds_v)[k_KQ_0/nthreads].x;
+
+        const int sum_c_u = ggml_cuda_dp4a(c_byte, u, 0);
+        const int sum_u   = ggml_cuda_dp4a(0x01010101, u, 0);
+
+        sum += Q_d * (K_pq2_0m[ib].m * (float) sum_u + K_pq2_0m[ib].d * (float) sum_c_u);
+    }
+
+    return sum;
+}
+
 // Turbo3 KQ dot product: dequantize K from turbo3 blocks, dot with Q (float2/half2)
 // Uses float Q path (like f16), not q8_1 integer path.
 // Q_v is half2[] or float2[] with D/2 pairs, partitioned nthreads-strided.
@@ -776,6 +816,40 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * __restrict
     }
 }
 
+// PQ2_0M V dequantize: extract `ne` float/half values at position i0 (y = m + c*d).
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_pq2_0m(const void * __restrict__ vx, void * __restrict__ dst, const int64_t i0) {
+    const block_pq2_0m * x = (const block_pq2_0m *) vx;
+
+    const int64_t ib  = i0 / QK_PQ2_0;
+    const int     iqs = (i0 % QK_PQ2_0) / 4;
+
+    static_assert(ne == 4, "bad ne");
+    const float d = x[ib].d;
+    const float m = x[ib].m;
+
+    const uint8_t byte = x[ib].qs[iqs];
+    const int c0 = byte & 0x03;
+    const int c1 = (byte >> 2) & 0x03;
+    const int c2 = (byte >> 4) & 0x03;
+    const int c3 = (byte >> 6) & 0x03;
+
+#ifdef FP16_AVAILABLE
+    if constexpr (std::is_same<T, half>::value) {
+        ((half2 *) dst)[0] = make_half2((__half)(m + c0 * d), (__half)(m + c1 * d));
+        ((half2 *) dst)[1] = make_half2((__half)(m + c2 * d), (__half)(m + c3 * d));
+    } else
+#endif // FP16_AVAILABLE
+    if constexpr (std::is_same<T, float>::value) {
+        ((float *) dst)[0] = m + c0 * d;
+        ((float *) dst)[1] = m + c1 * d;
+        ((float *) dst)[2] = m + c2 * d;
+        ((float *) dst)[3] = m + c3 * d;
+    } else {
+        static_assert(std::is_same_v<T, void>, "unsupported type");
+    }
+}
+
 // Turbo3 V dequantize: extract `ne` float/half values at position i0.
 //
 // Optimised for the ne==4 path (used by the VEC kernel with turbo3 V):
@@ -1019,6 +1093,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_q5_1<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_Q8_0) {
         return vec_dot_fattn_vec_KQ_q8_0<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_PQ2_0M) {
+        return vec_dot_fattn_vec_KQ_pq2_0m<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_BF16) {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_TURBO3_0) {
@@ -1047,6 +1123,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_q5_1<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_Q8_0) {
         return dequantize_V_q8_0<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_PQ2_0M) {
+        return dequantize_V_pq2_0m<T, ne>;
     } else if constexpr (type_V == GGML_TYPE_BF16) {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_TURBO3_0) {

@@ -948,6 +948,10 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
         case GGML_TYPE_TURBO4_0:
+        // Prism min/max KV cache type: writable from F32 via set-rows (set-rows.cu)
+        // and dequantizable to F16 via convert.cu, so it uses the same ATTENTION_F16
+        // streaming fallback (no native streaming FA kernel is instantiated for it).
+        case GGML_TYPE_PQ2_0M:
             result.classified = true;
             break;
         default:
@@ -969,6 +973,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
         case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_PQ2_0M:
             result.online_write = true;
             break;
         default:
@@ -1005,6 +1010,7 @@ ggml_backend_cuda_kv_stream_get_type_capabilities(ggml_type type) {
         case GGML_TYPE_TURBO2_0:
         case GGML_TYPE_TURBO3_0:
         case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_PQ2_0M:
             result.decode_f16 = true;
             break;
         default:
@@ -2793,6 +2799,11 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     FATTN_VEC_CASE(128, type_K, type_V)       \
     FATTN_VEC_CASE(256, type_K, type_V)       \
 
+// PQ2_0M blocks are 128 wide, so D=64 (half a block) cannot occur
+#define FATTN_VEC_CASES_D128_256(type_K, type_V) \
+    FATTN_VEC_CASE(128, type_K, type_V)          \
+    FATTN_VEC_CASE(256, type_K, type_V)          \
+
 #define FATTN_VEC_CASE_D512(type_K, type_V)                                                                          \
     {                                                                                                                \
         const bool type_K_okay = K->type == (type_K) || (K->type == GGML_TYPE_F32 && (type_K) == GGML_TYPE_F16);   \
@@ -2932,6 +2943,17 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0)
     FATTN_VEC_CASES_ALL_D(GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0)
 
+    // Prism PQ2_0M KV cache types (always enabled)
+    FATTN_VEC_CASES_D128_256(GGML_TYPE_PQ2_0M, GGML_TYPE_PQ2_0M)
+
+    // Mixed pq2_0m/q8_0 KV cache types
+    FATTN_VEC_CASES_D128_256(GGML_TYPE_PQ2_0M, GGML_TYPE_Q8_0)
+    FATTN_VEC_CASES_D128_256(GGML_TYPE_Q8_0,     GGML_TYPE_PQ2_0M)
+
+    // Mixed f16/pq2_0m KV cache types
+    FATTN_VEC_CASES_D128_256(GGML_TYPE_F16,      GGML_TYPE_PQ2_0M)
+    FATTN_VEC_CASES_D128_256(GGML_TYPE_PQ2_0M, GGML_TYPE_F16)
+
     GGML_ABORT("fatal error");
 }
 
@@ -2963,6 +2985,10 @@ static bool ggml_cuda_fattn_kv_type_supported(ggml_type type) {
         case GGML_TYPE_TURBO4_0:
             // turbo KV types; head-dim geometry is validated separately in
             // ggml_cuda_get_best_fattn_kernel (multiples of 64 only)
+            return true;
+        case GGML_TYPE_PQ2_0M:
+            // Prism min/max KV cache type; head-dim geometry is validated separately in
+            // ggml_cuda_get_best_fattn_kernel (whole 128-wide blocks only)
             return true;
         default:
             return false;
@@ -3073,6 +3099,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // - f16/bf16 + q8_0 (common K=f16, V=q8_0 setup)
         auto is_kv_compat = [](ggml_type t) {
             return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0
+                || t == GGML_TYPE_PQ2_0M
                 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
         };
         if (!is_kv_compat(K->type) || !is_kv_compat(V->type)) {
@@ -3094,6 +3121,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             (is_turbo(V->type) && V->ne[0] % 64 != 0)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+    }
+
+    // PQ2_0M blocks are 128 wide: a K/V row must be whole blocks (D = 64 is half a block)
+    if ((K->type == GGML_TYPE_PQ2_0M && K->ne[0] % QK_PQ2_0 != 0) ||
+        (V->type == GGML_TYPE_PQ2_0M && V->ne[0] % QK_PQ2_0 != 0)) {
+        return BEST_FATTN_KERNEL_NONE;
     }
 
     if (mask && mask->ne[2] != 1) {

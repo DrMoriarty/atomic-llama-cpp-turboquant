@@ -1,0 +1,6 @@
+// PQ2_0M K + PQ2_0M V (KV cache uses same type)
+
+#include "../fattn-vec.cuh"
+
+DECL_FATTN_VEC_CASE(128, GGML_TYPE_PQ2_0M, GGML_TYPE_PQ2_0M);
+DECL_FATTN_VEC_CASE(256, GGML_TYPE_PQ2_0M, GGML_TYPE_PQ2_0M);
