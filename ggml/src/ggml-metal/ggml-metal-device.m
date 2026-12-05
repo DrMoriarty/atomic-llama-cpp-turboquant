@@ -1469,14 +1469,16 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     ggml_is_contiguous(op->src[1]) && ggml_is_contiguous(op) &&
                     op->src[1]->ne[0] % 256 == 0;
             }
-            return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4;
+            return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4 &&
+                op->src[0]->type != GGML_TYPE_PQ2_0M; // KV-cache-only type: no mat-mul kernel on Metal
         case GGML_OP_MUL_MAT_ID:
             if (op->src[0]->type == GGML_TYPE_Q8_CR ||
                     op->src[0]->type == GGML_TYPE_Q5_CR ||
                     op->src[0]->type == GGML_TYPE_Q6_CR) {
                 return false;
             }
-            return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4;
+            return has_simdgroup_reduction && op->src[0]->type != GGML_TYPE_NVFP4 &&
+                op->src[0]->type != GGML_TYPE_PQ2_0M; // KV-cache-only type: no mat-mul kernel on Metal
         case GGML_OP_SET:
         case GGML_OP_CPY:
         case GGML_OP_DUP:
@@ -1491,6 +1493,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                            case GGML_TYPE_Q8_0:
                            case GGML_TYPE_Q1_0:
                            case GGML_TYPE_Q2_0:
+                           case GGML_TYPE_PQ2_0:
+                           // no Metal quantize_ptq1_0: a CPY into PTQ1_0 falls back to the CPU
                            case GGML_TYPE_Q4_0:
                            case GGML_TYPE_Q4_1:
                            case GGML_TYPE_Q5_0:
@@ -1519,6 +1523,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         }
                     case GGML_TYPE_Q1_0:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_PQ2_0:
+                    case GGML_TYPE_PTQ1_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -1543,7 +1549,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return op->src[0]->type != GGML_TYPE_NVFP4 &&
                 op->src[0]->type != GGML_TYPE_Q8_CR &&
                 op->src[0]->type != GGML_TYPE_Q5_CR &&
-                op->src[0]->type != GGML_TYPE_Q6_CR;
+                op->src[0]->type != GGML_TYPE_Q6_CR &&
+                op->src[0]->type != GGML_TYPE_PQ2_0M; // no kernel_get_rows_pq2_0m
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
