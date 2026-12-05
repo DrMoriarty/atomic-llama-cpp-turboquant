@@ -207,6 +207,49 @@ void quantize(uint dst_idx, uint src_idx)
     }
 }
 #endif
+
+// PQ2_0M (Prism min/max Q2_0 at group 128): range-based scale d = (max - min) / 3
+// and per-block offset m = min, so all four 2-bit levels span the full block
+// range [min, min+d, min+2d, min+3d=max]. Dequant is m + q * d. Same 2-bit code
+// packing as PQ2_0 (4 codes per byte); the only differences are the range-based
+// d, the stored m, and the (w - min) normalization.
+#if defined(DATA_A_PQ2_0M)
+// round half away from zero, matching CPU roundf. The floor(x + 0.5) idiom rounds
+// up when x sits within an ulp below a boundary, because the addition itself
+// rounds; comparing x - floor(x) against 0.5 does not.
+uint quantize_pq2_0m(float x)
+{
+    const float f = floor(x);
+    const int q = int(f) + ((x - f) >= 0.5f ? 1 : 0);
+    return uint(clamp(q, 0, 3));
+}
+
+void quantize(uint dst_idx, uint src_idx)
+{
+    float vmin = 1.0f / 0.0f;
+    float vmax = -vmin;
+
+    [[unroll]] for (int j = 0; j < QUANT_K_PQ2_0M; ++j) {
+        const float v = float(data_s[src_idx + j]);
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+    }
+
+    const float d = (vmax - vmin) / 3.0f;
+    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+
+    data_q[dst_idx].d = float16_t(d);
+    data_q[dst_idx].m = float16_t(vmin);
+
+    [[unroll]] for (int j = 0; j < QUANT_K_PQ2_0M / 4; ++j) {
+        const uint q0 = quantize_pq2_0m((float(data_s[src_idx + 4*j    ]) - vmin) * id);
+        const uint q1 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 1]) - vmin) * id);
+        const uint q2 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 2]) - vmin) * id);
+        const uint q3 = quantize_pq2_0m((float(data_s[src_idx + 4*j + 3]) - vmin) * id);
+        data_q[dst_idx].qs[j] = uint8_t(q0 | (q1 << 2u) | (q2 << 4u) | (q3 << 6u));
+    }
+}
+#endif
 #if defined(DATA_A_TURBO3_0)
 const float TS1[128] = float[128](
     -1,  1,  1, -1, -1,  1, -1,  1, -1, -1,  1,  1,  1,  1,  1,  1,

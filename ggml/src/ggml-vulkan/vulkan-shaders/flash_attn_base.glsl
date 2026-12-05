@@ -106,6 +106,9 @@ layout (binding = 6) readonly buffer MO {uint32_t data_mask_opt[];};
 #define FA_TYPE_TQ3_1S 45u
 #define FA_TYPE_TQ4_1S 46u
 #define FA_TYPE_TURBO4_0 47u
+#define FA_TYPE_PQ2_0  142u
+#define FA_TYPE_PTQ1_0 143u
+#define FA_TYPE_PQ2_0M 145u
 
 #if defined(BFLOAT16)
 #define O_TYPE float
@@ -134,6 +137,7 @@ uint fa_block_elems(uint ty) {
         case FA_TYPE_TURBO2_0: return uint(QUANT_K_TURBO2_0); // GGML_TYPE_TURBO2_0
         case FA_TYPE_TURBO3_0: return uint(QUANT_K_TURBO3_0); // GGML_TYPE_TURBO3_0
         case FA_TYPE_TURBO4_0: return uint(QUANT_K_TURBO4_0); // GGML_TYPE_TURBO4_0
+        case FA_TYPE_PQ2_0M: return uint(QUANT_K_PQ2_0M); // GGML_TYPE_PQ2_0M
         default:           return 1u;
     }
 }

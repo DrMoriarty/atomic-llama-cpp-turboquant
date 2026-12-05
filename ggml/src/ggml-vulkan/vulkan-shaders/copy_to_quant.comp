@@ -104,6 +104,7 @@ layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
 // data_s / data_q, so each half is compiled with renamed buffers.
 #define quantize quantize_k
 #define quantize_q2_0 quantize_q2_0_k
+#define quantize_pq2_0m quantize_pq2_0m_k
 #define best_index best_index_k
 #define tq4_choose_index tq4_choose_index_k
 #define data_s data_s_k
@@ -111,12 +112,14 @@ layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
 #include "quantize_fns.glsl"
 #undef quantize
 #undef quantize_q2_0
+#undef quantize_pq2_0m
 #undef best_index
 #undef tq4_choose_index
 #undef data_s
 #undef data_q
 #define quantize quantize_v
 #define quantize_q2_0 quantize_q2_0_v
+#define quantize_pq2_0m quantize_pq2_0m_v
 #define best_index best_index_v
 #define tq4_choose_index tq4_choose_index_v
 #define data_s data_s_v
@@ -124,6 +127,7 @@ layout (binding = 1) writeonly buffer Q {A_TYPE data_q[];};
 #include "quantize_fns.glsl"
 #undef quantize
 #undef quantize_q2_0
+#undef quantize_pq2_0m
 #undef best_index
 #undef tq4_choose_index
 #undef data_s
