@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
@@ -214,6 +215,10 @@ struct llama_model_loader {
             llama_mlocks * lmlocks,
             llama_progress_callback progress_callback,
             void * progress_callback_user_data);
+
+    // tensors present in the file that create_tensor deliberately left unloaded (TENSOR_SKIP, e.g. the MTP
+    // block when speculation is off), so metadata that names them (prism.hadamard) can tell them from missing ones
+    std::unordered_set<std::string> skipped_tensors;
 
     std::string ftype_name() const;
 

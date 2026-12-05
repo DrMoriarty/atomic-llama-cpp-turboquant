@@ -161,6 +161,10 @@ extern "C" {
         LLAMA_FTYPE_MOSTLY_TQ4_1S        = 44, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q5_CR         = 45, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_Q6_CR         = 46, // except 1d tensors
+        // Prism-private formats; ids match the published ggufs (general.file_type 141 for PQ2_0, 143 for PTQ1_0)
+        LLAMA_FTYPE_MOSTLY_PQ2_0         = 141, // except 1d tensors (group-128 Q2_0)
+        LLAMA_FTYPE_MOSTLY_PQ2_0_LEGACY  = 142, // pre-rename value for the same format, still found in published ggufs
+        LLAMA_FTYPE_MOSTLY_PTQ1_0        = 143, // except 1d tensors (group-128 ternary, 1.75 bpw)
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

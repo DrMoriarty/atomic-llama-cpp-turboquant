@@ -438,7 +438,12 @@ extern "C" {
         GGML_TYPE_Q8_CR   = 48, // Q8_0 blocks of a ConvRot-rotated tensor
         GGML_TYPE_Q5_CR   = 49, // Q5_0 blocks of a ConvRot-rotated tensor
         GGML_TYPE_Q6_CR   = 50, // Q6_K blocks of a ConvRot-rotated tensor
-        GGML_TYPE_COUNT   = 51,
+        // Prism-private weight types, GGUF-stored. Ids match the published PrismML ggufs, which store the raw
+        // enum values 142/143/145 in tensor infos. Our enum occupies 43..50 (turbo/ConvRot), so 51..141 are free.
+        GGML_TYPE_PQ2_0  = 142, // Prism group-128 Q2_0 (upstream Q2_0 is group 64)
+        GGML_TYPE_PTQ1_0 = 143, // Prism group-128 ternary, 1.75 bpw
+        GGML_TYPE_PQ2_0M = 145, // Prism min/max (range-scale) Q2_0, group 128, KV-cache only
+        GGML_TYPE_COUNT   = 146,
     };
 
     // precision
@@ -487,6 +492,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q8_CR   = 29, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q5_CR   = 30, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q6_CR   = 31, // except 1d tensors
+        GGML_FTYPE_MOSTLY_PQ2_0  = 128, // except 1d tensors (Prism-private group-128 Q2_0)
+        GGML_FTYPE_MOSTLY_PTQ1_0 = 129, // except 1d tensors (Prism-private group-128 ternary)
     };
 
     // available tensor operations:
