@@ -454,6 +454,71 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(DATA_A_PTQ1_0)
+// 128-element blocks, 7 dwords: qs words 0..5, qh[0] | qh[1] << 8 | d << 16. One
+// buf_a entry holds a 32-element chunk of a block, decoded to {-1, 0, 1} int8
+// lanes so the dot against q8_1 activations needs only the per-block scale.
+#include "ptq1_0.glsl"
+
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
+    const uint ibk = ib / 4u;   // 128-element block
+    const uint c   = ib % 4u;   // 32-element chunk inside the block
+    const uint wb  = ibk * 7u;
+
+    vec4 q;
+    if (c == 3u && iqs >= 6u) {
+        // elements 120..127 live in qh, 4 trits per byte, even elements in qh[0]
+        vec4 qa, qb;
+        ptq1_0_qh_levels(data_a_u32[wb + 6u], qa, qb);
+        q = (iqs == 6u) ? vec4(qa.x, qb.x, qa.y, qb.y) : vec4(qa.z, qb.z, qa.w, qb.w);
+        q -= vec4(1.0f);
+    } else {
+        uint wl;
+        uint level;
+        if (c == 0u) {
+            wl    = iqs % 4u;                     // elements 0..15 (level 0), 16..31 (level 1)
+            level = iqs / 4u;
+        } else if (c == 1u) {
+            wl    = iqs % 4u;                     // elements 32..47 (level 2), 48..63 (level 3)
+            level = 2u + iqs / 4u;
+        } else if (c == 2u) {
+            wl    = (iqs < 4u) ? iqs : 4u + (iqs & 1u);  // elements 64..79 (level 4), then 80..95
+            level = (iqs < 4u) ? 4u : (iqs - 4u) / 2u;
+        } else {
+            wl    = 4u + (iqs & 1u);              // elements 96..119 (levels 2..4 of words 4..5)
+            level = 2u + iqs / 2u;
+        }
+
+        ptq1_0_word_level(data_a_u32[wb + wl], level, q);
+        q -= vec4(1.0f);
+    }
+
+    buf_a[buf_ib].qs[iqs] = pack32(i8vec4(q));
+
+    if (iqs == 0) {
+        buf_a[buf_ib].dm = FLOAT_TYPE(unpackHalf2x16(data_a_u32[wb + 6u] >> 16u).x);
+    }
+}
+
+void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
+    cache_a[reg_ib].dm = buf_a[buf_ib].dm;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; ++iqs) {
+        cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
+    }
+}
+
+ACC_TYPE mmq_dot_product(const uint ib_a) {
+    int32_t q_sum = 0;
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        q_sum += dotPacked4x8EXT(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+    }
+
+    return ACC_TYPE(float(cache_a[ib_a].dm) * float(q_sum) * float(cache_b.ds.x));
+}
+#endif
+
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;

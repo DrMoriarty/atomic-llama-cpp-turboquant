@@ -10046,6 +10046,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // TQ3_1S: DeepSeek-V4 MLA head_dim=512 batched-prefill shape.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_TQ3_1S, GGML_TYPE_F32, 128, 512, 512, {1, 1}, {1, 1}));
 
+    // PTQ1_0: q8_1 MMQ prefill (n > mul_mat_vec_max_cols = 8 forces the int-dot
+    // mul_mm path). m/n straddle the s/m/l MMQ warptile crossover points (32/64)
+    // and k spans several 128-weight blocks per row.
+    for (int k : { 256, 2048 }) {
+        for (int m : { 16, 33, 64, 256 }) {
+            for (int n : { 9, 16, 64 }) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     // TQ3_1S / TQ4_1S: non-contiguous src1 (k_v > k view) with batched n, to exercise
     // the rotate-act contiguity fallback. rotate-act walks src1 as a flat array so it
     // requires contiguous src1; non-contiguous must fall back to the standard mul_mm

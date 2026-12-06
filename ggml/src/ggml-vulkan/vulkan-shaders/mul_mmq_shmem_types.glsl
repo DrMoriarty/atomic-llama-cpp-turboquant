@@ -39,6 +39,14 @@ struct block_a_cache {
     uint32_t qh;
     FLOAT_TYPEV2 dm;
 };
+#elif defined(DATA_A_PTQ1_0)
+#define QUANT_R_MMQ 1
+// Same shape as Q8_0: the 32-element chunk is decoded to {-1, 0, 1} int8 lanes at
+// shmem-load time (see mul_mmq_funcs.glsl), so no bias term in the dot product.
+struct block_a_cache {
+    int32_t qs[32/4];
+    FLOAT_TYPE dm;
+};
 #elif defined(DATA_A_Q8_0)
 #define QUANT_R_MMQ 1
 // AMD likes 4, Intel likes 1 and Nvidia likes 2
