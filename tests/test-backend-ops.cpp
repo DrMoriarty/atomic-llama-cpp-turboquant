@@ -10057,6 +10057,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // PTQ1_0: q8_1 decode matvec (mul_mat_vecq_ptq1_0.comp), one quantized
+    // activation set against n <= 8 token rows (MTP batch). n = 7 and n = 8
+    // exercise the partial column-group passes (CG=3: groups of 3, 3, then 1/2).
+    for (int k : { 256, 2048 }) {
+        for (int m : { 256, 1536 }) {
+            for (int n : { 1, 2, 3, 4, 5, 6, 7, 8 }) {
+                test_cases.emplace_back(new test_mul_mat(GGML_TYPE_PTQ1_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+
     // TQ3_1S / TQ4_1S: non-contiguous src1 (k_v > k view) with batched n, to exercise
     // the rotate-act contiguity fallback. rotate-act walks src1 as a flat array so it
     // requires contiguous src1; non-contiguous must fall back to the standard mul_mm
