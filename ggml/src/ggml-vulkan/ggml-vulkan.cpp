@@ -628,6 +628,8 @@ enum shader_reduction_mode {
 static constexpr uint32_t num_argsort_pipelines = 11;
 static constexpr uint32_t num_topk_moe_pipelines = 10;
 static constexpr uint32_t num_topk_pipelines = 11;
+// fwht pipelines cover n = 64, 128, 256, 512, 1024, 2048, 4096
+static constexpr uint32_t num_fwht_pipelines = 7;
 
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax_norm{ GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
                                                                              GGML_OP_VIEW,     GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
@@ -1069,7 +1071,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_strided_f32;
-    vk_pipeline pipeline_fwht_f32[4];
+    vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
@@ -6050,17 +6052,22 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         (device->architecture == vk_device_architecture::INTEL_XE2 && ggml_vk_intel_windows_driver_equals_or_newer_than(device->properties.driverVersion, 101, 8860));
     if (can_use_fwht && device->subgroup_basic && device->subgroup_shuffle) {
         int idx = 0;
-        for (uint32_t n : {64, 128, 256, 512}) {
-            if (device->subgroup_size <= n) {
+        for (uint32_t n : {64, 128, 256, 512, 1024, 2048, 4096}) {
+            // each thread keeps n / subgroup_size floats in registers, cap it to bound register pressure
+            if (device->subgroup_size <= n && n / device->subgroup_size <= 64) {
                 ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n }, 1, true, true, device->subgroup_size);
             }
             ++idx;
         }
     } else if (can_use_fwht) {
         int idx = 0;
-        for (uint32_t n : {64, 128, 256, 512}) {
-            const uint32_t block_size = std::min(device->subgroup_size, n);
-            ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n }, 1);
+        for (uint32_t n : {64, 128, 256, 512, 1024, 2048, 4096}) {
+            // large n uses a fixed block size to keep the per-thread register array small
+            const uint32_t block_size = n >= 1024 ? 128 : std::min(device->subgroup_size, n);
+            if (4 * sizeof(float) * n <= device->properties.limits.maxComputeSharedMemorySize &&
+                block_size * 4 <= device->properties.limits.maxComputeWorkGroupInvocations) {
+                ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n }, 1);
+            }
             ++idx;
         }
     }
@@ -10405,13 +10412,15 @@ static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_con
 }
 
 static int ggml_vk_fwht_pipeline_idx(int64_t n) {
-    switch (n) {
-        case 64:  return 0;
-        case 128: return 1;
-        case 256: return 2;
-        case 512: return 3;
-        default:  return -1;
+    if (n < 64 || n > 4096 || (n & (n - 1)) != 0) {
+        return -1;
     }
+    int idx = 0;
+    while (n > 64) {
+        n >>= 1;
+        ++idx;
+    }
+    return idx;
 }
 
 static bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor * src1, const ggml_tensor * dst) {
