@@ -56,16 +56,41 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
             const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
             const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_A / 2;
 
-            const uint ib  = idx / 16;
+            // idx counts 8-element units: 16 per 128-wide block.
+            const uint ib  = idx >> 4u;
             const uint grp = idx & 0xfu;      // which 8-element group inside the block
-            const uint e0  = grp * 8u;
 
-            const float d = float(data_a[ib].d);
+            const float d  = float(data_a[ib].d);
+            const uint  wb = ib * 7u;
 
-            [[unroll]] for (uint l = 0; l < 4; ++l) {
-                buf_a[buf_idx + l] = FLOAT_TYPEV2(
-                    ptq1_0_trit(ib, 0u, e0 + 2u*l)      * d,
-                    ptq1_0_trit(ib, 0u, e0 + 2u*l + 1u) * d);
+            if (grp < 15u) {
+                // elements 8*grp .. 8*grp+7: two consecutive qs words at one trit level
+                uint wl, level;
+                if (grp < 10u) {
+                    wl    = (grp & 1u) * 2u;  // elements 16*level + j
+                    level = grp >> 1u;
+                } else {
+                    wl    = 4u;               // elements 80 + 8*level + j, qs[16..23] = words 4,5
+                    level = grp - 10u;
+                }
+                vec4 q0, q1;
+                ptq1_0_word_level(data_a_u32[wb + wl],      level, q0);
+                ptq1_0_word_level(data_a_u32[wb + wl + 1u], level, q1);
+                buf_a[buf_idx    ] = FLOAT_TYPEV2(d * (q0.x - 1.0f), d * (q0.y - 1.0f));
+                buf_a[buf_idx + 1] = FLOAT_TYPEV2(d * (q0.z - 1.0f), d * (q0.w - 1.0f));
+                buf_a[buf_idx + 2] = FLOAT_TYPEV2(d * (q1.x - 1.0f), d * (q1.y - 1.0f));
+                buf_a[buf_idx + 3] = FLOAT_TYPEV2(d * (q1.z - 1.0f), d * (q1.w - 1.0f));
+            } else {
+                // elements 120..127: qh[0] and qh[1] hold 4 trits each, pair t = level t of both bytes
+                const uint w6 = data_a_u32[wb + 6u];
+                uint x = (w6 & 0xFFu) | (((w6 >> 8u) & 0xFFu) << 16u);
+                [[unroll]] for (uint t = 0u; t < 4u; ++t) {
+                    const uint m = x * 3u;
+                    x = m & 0x00FF00FFu;
+                    const float qt0 = float((m >> 8u) & 3u);
+                    const float qt1 = float((m >> 24u) & 3u);
+                    buf_a[buf_idx + t] = FLOAT_TYPEV2(d * (qt0 - 1.0f), d * (qt1 - 1.0f));
+                }
             }
 #elif defined(DATA_A_PQ2_0)
             const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;

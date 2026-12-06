@@ -60,6 +60,11 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
 #if defined(A_TYPE_PACKED32)
 layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
 #endif
+#if defined(DATA_A_PTQ1_0)
+// Raw dword view of the same binding, for the packed trit decode in
+// mul_mm_funcs.glsl (7 dwords per 128-element block: qs words 0..5, qh|d word 6).
+layout (binding = 0) readonly buffer A_U32 {uint data_a_u32[];};
+#endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
