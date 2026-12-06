@@ -7,16 +7,16 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 // Wave64-specialized PTQ1_0 plain matvec (decode path, f32 activations).
 //
-// Same item layout as mul_mat_vec_ptq1_0.comp (two items per block, half 0 =
-// qs dwords 0..2 plus the qh dword, half 1 = dwords 3..5), so activations are
-// loaded once per item and shared by all rows, but the per-row decode state is
-// kept as 16-bit lane residues instead of decoded vec4 arrays: the stock
-// kernel holds q[NUM_ROWS][5] vec4s (~80 registers) while the recurrence
-// residues of three dwords per row are six words, which leaves room for more
-// waves per CU on wave64 devices. The decode itself is unchanged: base-3
-// remainder recurrence, two bytes at a time in the 16-bit lanes of a dword.
-// Weight = (trit - 1) * d, so sum w*y = d * (sum trit*y - sum y); the y sums
-// are item-wide and shared by all rows.
+// Slot-based lane mapping: each lane owns a fixed (h,k) slot, 6 slots per
+// 128-weight block (half h in 0..1, qs dword k in 0..2 of that half), 10
+// blocks per workgroup iteration. A slot loads only its own 5 activation
+// vec4s (plus the qh pair for slot h0k0) instead of one lane reading the
+// whole half, decodes its single dword across all NUM_ROWS rows and folds
+// the 6 slots with one final subgroupAdd. The per-row decode state shrinks
+// to the two 16-bit lane residues of one dword. The decode itself is
+// unchanged: base-3 remainder recurrence, two bytes at a time in the 16-bit
+// lanes of a dword. Weight = (trit - 1) * d, so sum w*y = d * (sum trit*y -
+// sum y); the y sums are per slot and shared by all rows.
 //
 // Block layout (see ptq1_0.glsl / types.glsl), 128 weights, 7 dwords:
 //   dwords 0..5 : qs[0..23]  byte j, trit t -> j < 16 : element 16*t + j,
@@ -60,55 +60,45 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint num_blocks_per_row = p.ncols / QUANT_K;
     const uint tid = gl_LocalInvocationID.x;
 
+    // Fixed slot per lane: s = tid%6 -> (h,k); BLOCK_SIZE/6 = 10 blocks per
+    // iteration, the 4 lanes with ix == 10 stay idle.
+    const uint it_size = BLOCK_SIZE / 6u;
+    const uint ix = tid / 6u;
+    const uint s = tid - 6u * ix;
+    const uint h = s / 3u;
+    const uint k = s - 3u * h;
+
     FLOAT_TYPE temp[NUM_ROWS];
     [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
         temp[n] = FLOAT_TYPE(0);
     }
 
-    const uint num_items = 2u * num_blocks_per_row;
-    for (uint item = tid; item < num_items; item += BLOCK_SIZE) {
-        const uint ib = item >> 1u;
-        const uint h = item & 1u;
+    const uint num_it = (num_blocks_per_row + it_size - 1u) / it_size;
+    for (uint it = 0; it < num_it; ++it) {
+        const uint ib = it * it_size + ix;
+        if (ix >= it_size || ib >= num_blocks_per_row) {
+            continue;
+        }
         const uint yb4 = (b_offset + ib * QUANT_K) >> 2u;
 
         FLOAT_TYPE acc[NUM_ROWS];
         FLOAT_TYPE d[NUM_ROWS];
         uint w6[NUM_ROWS];
+        uint vl[NUM_ROWS], vh[NUM_ROWS];
         [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
             const uint rn = first_row + min(n, num_rows - 1u);
             const uint wb = (a_offset + rn * num_blocks_per_row + ib) * PTQ1_0_DWORDS;
             acc[n] = FLOAT_TYPE(0);
             w6[n] = data_a_u32[wb + 6u];
             d[n] = FLOAT_TYPE(unpackHalf2x16(w6[n] >> 16u).x);
-        }
-
-        // 16-bit lane residues (bytes 0,2 and 1,3) of this half's three qs dwords.
-        uint vl[NUM_ROWS][3], vh[NUM_ROWS][3];
-        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
-            const uint wb = (a_offset + (first_row + min(n, num_rows - 1u)) * num_blocks_per_row + ib) * PTQ1_0_DWORDS;
-            [[unroll]] for (uint k = 0; k < 3u; ++k) {
-                const uint w = data_a_u32[wb + 3u*h + k];
-                vl[n][k] = w & LANE_MASK;
-                vh[n][k] = (w >> 8u) & LANE_MASK;
-            }
+            const uint w = data_a_u32[wb + 3u*h + k];
+            vl[n] = w & LANE_MASK;
+            vh[n] = (w >> 8u) & LANE_MASK;
         }
 
         FLOAT_TYPE ysum = FLOAT_TYPE(0);
 
-        [[unroll]] for (uint t = 0; t < 5u; ++t) {
-            const vec4 y0 = data_b_v4[dword_y4(t, 0u, h, yb4)];
-            const vec4 y1 = data_b_v4[dword_y4(t, 1u, h, yb4)];
-            const vec4 y2 = data_b_v4[dword_y4(t, 2u, h, yb4)];
-            ysum += y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w
-                  + y2.x + y2.y + y2.z + y2.w;
-            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
-                acc[n] += dot(decode_level(vl[n][0], vh[n][0]), y0)
-                        + dot(decode_level(vl[n][1], vh[n][1]), y1)
-                        + dot(decode_level(vl[n][2], vh[n][2]), y2);
-            }
-        }
-
-        if (h == 0u) {
+        if (s == 0u) {
             // qh dword: four trit levels of two bytes -> elements 120..127.
             const vec4 y0 = data_b_v4[yb4 + 30u];
             const vec4 y1 = data_b_v4[yb4 + 31u];
@@ -122,6 +112,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
                     qh[t] = vec2(float(bitfieldExtract(m, 8, 2)), float(bitfieldExtract(m, 24, 2)));
                 }
                 acc[n] += dot(vec4(qh[0], qh[1]), y0) + dot(vec4(qh[2], qh[3]), y1);
+            }
+        }
+
+        [[unroll]] for (uint t = 0; t < 5u; ++t) {
+            const vec4 y = data_b_v4[dword_y4(t, k, h, yb4)];
+            ysum += y.x + y.y + y.z + y.w;
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                acc[n] += dot(decode_level(vl[n], vh[n]), y);
             }
         }
 
