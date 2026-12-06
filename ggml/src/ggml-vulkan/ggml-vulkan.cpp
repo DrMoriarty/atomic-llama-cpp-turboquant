@@ -5591,6 +5591,12 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_IQ4_XS], "mul_mat_vec_iq4_xs64_f32",
             mul_mat_vec_iq4_xs64_f32_len, mul_mat_vec_iq4_xs64_f32_data,
             "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {64, 2}, 1, true, true, 64);
+
+        // PTQ1_0: two lanes per 128-weight block, level-major decode, no shared
+        // memory and no per-row decode arrays (see mul_mat_vec_ptq1_0_64.comp).
+        ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_PTQ1_0], "mul_mat_vec_ptq1_0_64_f32",
+            mul_mat_vec_ptq1_0_64_f32_len, mul_mat_vec_ptq1_0_64_f32_data,
+            "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {8, 1, 1}, {64, 8}, 1, true, true, 64);
     }
 
 #undef OCP_DMMV_DATA

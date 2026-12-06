@@ -1,0 +1,164 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Wave64-specialized PTQ1_0 plain matvec (decode path, f32 activations).
+//
+// Same item layout as mul_mat_vec_ptq1_0.comp (two items per block, half 0 =
+// qs dwords 0..2 plus the qh dword, half 1 = dwords 3..5), so activations are
+// loaded once per item and shared by all rows, but the per-row decode state is
+// kept as 16-bit lane residues instead of decoded vec4 arrays: the stock
+// kernel holds q[NUM_ROWS][5] vec4s (~80 registers) while the recurrence
+// residues of three dwords per row are six words, which leaves room for more
+// waves per CU on wave64 devices. The decode itself is unchanged: base-3
+// remainder recurrence, two bytes at a time in the 16-bit lanes of a dword.
+// Weight = (trit - 1) * d, so sum w*y = d * (sum trit*y - sum y); the y sums
+// are item-wide and shared by all rows.
+//
+// Block layout (see ptq1_0.glsl / types.glsl), 128 weights, 7 dwords:
+//   dwords 0..5 : qs[0..23]  byte j, trit t -> j < 16 : element 16*t + j,
+//                                          j >= 16 : element 80 + 8*t + (j - 16)
+//   dword  6    : qh[0], qh[1] (4 trits each, element 120 + 2*t + h), d (f16)
+
+layout (binding = 0) readonly buffer A_U32 {uint data_a_u32[];};
+
+#define PTQ1_0_DWORDS 7u
+#define LANE_MASK     0x00FF00FFu
+
+// (v << 1u) + v maps to a single-cycle shift-add on AMD GCN/RDNA.
+#define MUL3(v) (((v) << 1u) + (v))
+
+// vec4 index (B is f32) of item half h, word k (0..2) at trit level t: half 0
+// reads elements 16t + 4k + 0..3, half 1 reads 16t + 12..15 for its first word
+// and 80 + 8t + 0..7 for the other two.
+uint dword_y4(const uint t, const uint k, const uint h, const uint yb4) {
+    return h == 0u ? yb4 + 4u*t + k
+                   : (k == 0u ? yb4 + 4u*t + 3u : yb4 + 20u + 2u*t + (k - 1u));
+}
+
+// One trit level of a dword: the four trits of elements base..base+3 as
+// floats, advancing the 16-bit lane residues. bitfieldExtract maps to the
+// single-cycle v_bfe on AMD GCN/RDNA.
+vec4 decode_level(inout uint vl, inout uint vh) {
+    const uint wl = MUL3(vl);
+    const uint wh = MUL3(vh);
+    vl = wl & LANE_MASK;
+    vh = wh & LANE_MASK;
+    return vec4(float(bitfieldExtract(wl, 8, 2)),
+                float(bitfieldExtract(wh, 8, 2)),
+                float(bitfieldExtract(wl, 24, 2)),
+                float(bitfieldExtract(wh, 24, 2)));
+}
+
+void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    const uint num_blocks_per_row = p.ncols / QUANT_K;
+    const uint tid = gl_LocalInvocationID.x;
+
+    FLOAT_TYPE temp[NUM_ROWS];
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = FLOAT_TYPE(0);
+    }
+
+    const uint num_items = 2u * num_blocks_per_row;
+    for (uint item = tid; item < num_items; item += BLOCK_SIZE) {
+        const uint ib = item >> 1u;
+        const uint h = item & 1u;
+        const uint yb4 = (b_offset + ib * QUANT_K) >> 2u;
+
+        FLOAT_TYPE acc[NUM_ROWS];
+        FLOAT_TYPE d[NUM_ROWS];
+        uint w6[NUM_ROWS];
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint rn = first_row + min(n, num_rows - 1u);
+            const uint wb = (a_offset + rn * num_blocks_per_row + ib) * PTQ1_0_DWORDS;
+            acc[n] = FLOAT_TYPE(0);
+            w6[n] = data_a_u32[wb + 6u];
+            d[n] = FLOAT_TYPE(unpackHalf2x16(w6[n] >> 16u).x);
+        }
+
+        // 16-bit lane residues (bytes 0,2 and 1,3) of this half's three qs dwords.
+        uint vl[NUM_ROWS][3], vh[NUM_ROWS][3];
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            const uint wb = (a_offset + (first_row + min(n, num_rows - 1u)) * num_blocks_per_row + ib) * PTQ1_0_DWORDS;
+            [[unroll]] for (uint k = 0; k < 3u; ++k) {
+                const uint w = data_a_u32[wb + 3u*h + k];
+                vl[n][k] = w & LANE_MASK;
+                vh[n][k] = (w >> 8u) & LANE_MASK;
+            }
+        }
+
+        FLOAT_TYPE ysum = FLOAT_TYPE(0);
+
+        [[unroll]] for (uint t = 0; t < 5u; ++t) {
+            const vec4 y0 = data_b_v4[dword_y4(t, 0u, h, yb4)];
+            const vec4 y1 = data_b_v4[dword_y4(t, 1u, h, yb4)];
+            const vec4 y2 = data_b_v4[dword_y4(t, 2u, h, yb4)];
+            ysum += y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w
+                  + y2.x + y2.y + y2.z + y2.w;
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                acc[n] += dot(decode_level(vl[n][0], vh[n][0]), y0)
+                        + dot(decode_level(vl[n][1], vh[n][1]), y1)
+                        + dot(decode_level(vl[n][2], vh[n][2]), y2);
+            }
+        }
+
+        if (h == 0u) {
+            // qh dword: four trit levels of two bytes -> elements 120..127.
+            const vec4 y0 = data_b_v4[yb4 + 30u];
+            const vec4 y1 = data_b_v4[yb4 + 31u];
+            ysum += y0.x + y0.y + y0.z + y0.w + y1.x + y1.y + y1.z + y1.w;
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                uint vq = (w6[n] & 0xFFu) | (((w6[n] >> 8u) & 0xFFu) << 16u);
+                vec2 qh[4];
+                [[unroll]] for (uint t = 0; t < 4u; ++t) {
+                    const uint m = MUL3(vq);
+                    vq = m & LANE_MASK;
+                    qh[t] = vec2(float(bitfieldExtract(m, 8, 2)), float(bitfieldExtract(m, 24, 2)));
+                }
+                acc[n] += dot(vec4(qh[0], qh[1]), y0) + dot(vec4(qh[2], qh[3]), y1);
+            }
+        }
+
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[n] = fma(d[n], acc[n] - ysum, temp[n]);
+        }
+    }
+
+    [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+        temp[n] = subgroupAdd(temp[n]);
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            if (n < num_rows) {
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    temp[n] += FLOAT_TYPE(data_fuse0[d_offset + first_row + n]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                    temp[n] += FLOAT_TYPE(data_fuse1[d_offset + first_row + n]);
+                }
+                data_d[d_offset + first_row + n] = D_TYPE(temp[n]);
+            }
+        }
+    }
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}

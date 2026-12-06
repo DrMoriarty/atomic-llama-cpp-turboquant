@@ -938,6 +938,13 @@ void process_shaders() {
                           std::pair<std::string, std::string>{"pq2_0", "mul_mat_vec.comp"}}) {
         const std::string data_a_key = "DATA_A_" + to_uppercase(t.first);
 
+        // Wave64-specialized plain matvec for PTQ1_0 (see mul_mat_vec_ptq1_0_64.comp):
+        // two lanes per block, level-major decode, no shared memory. f32
+        // activations, single column, subgroup-size-64 devices only.
+        if (t.first == "ptq1_0") {
+            string_to_spv("mul_mat_vec_ptq1_0_64_f32", "mul_mat_vec_ptq1_0_64.comp", merge_maps(base_dict, {{"DATA_A_PTQ1_0", "1"}, {"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+        }
+
         for (const auto& bs : {std::pair<std::string, std::string>{"f32", "float"},
                                std::pair<std::string, std::string>{"f16", "float16_t"}}) {
             const std::string v2 = (bs.first == "f32") ? "vec2" : "f16vec2";
