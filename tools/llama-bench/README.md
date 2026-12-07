@@ -2,6 +2,8 @@
 
 Performance testing tool for llama.cpp.
 
+For measurement methodology, why bench and llama-cli disagree, and how to run it honestly, see [docs/llama-bench.md](../../docs/llama-bench.md).
+
 ## Table of contents
 
 1. [Syntax](#syntax)
