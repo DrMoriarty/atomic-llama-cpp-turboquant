@@ -7,10 +7,15 @@
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
-#if !defined(DATA_A_F32) && !defined(DATA_A_F16) && !defined(DATA_A_BF16)
-#define K_PER_ITER 8
-#else
+#if defined(DATA_A_F32) || defined(DATA_A_F16) || defined(DATA_A_BF16)
 #define K_PER_ITER 4
+#elif defined(DATA_A_PQ2_0)
+// PQ2_0: group 128 at 2 bits per value. One thread run of 16 values is two
+// packed u16 loads, which halves the per-value load count vs the generic
+// 8-value run of two scalar byte loads.
+#define K_PER_ITER 16
+#else
+#define K_PER_ITER 8
 #endif
 
 
@@ -61,6 +66,15 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         const vec4 bv0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
         const vec4 bv1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
 #endif
+#elif defined(DATA_A_PQ2_0)
+        const uint bvi = (j*p.batch_stride_b + b_offset + iybs + iqs) / 4;
+        const vec4 bv0 = vec4(data_b_v4[bvi]);
+        const vec4 bv1 = vec4(data_b_v4[bvi + 1]);
+        const vec4 bv2 = vec4(data_b_v4[bvi + 2]);
+        const vec4 bv3 = vec4(data_b_v4[bvi + 3]);
+        // sum of the 16 activation values of this run, shared by all rows
+        const float bs = bv0.x + bv0.y + bv0.z + bv0.w + bv1.x + bv1.y + bv1.z + bv1.w +
+                         bv2.x + bv2.y + bv2.z + bv2.w + bv3.x + bv3.y + bv3.z + bv3.w;
 #else
         bool OOB_y;
         bool OOB_z;
@@ -73,7 +87,19 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             const uint ib = (ibi + col)/QUANT_K; // block index
             ibi += p.ncols;
 
-#if K_PER_ITER == 8
+#if K_PER_ITER == 16 && defined(DATA_A_PQ2_0)
+            // 16 values from two packed u16 loads; PQ2_0 has no min component.
+            // weight = (q - 1) * dm: dots against the raw q minus the activation sum.
+            const uint qa = uint(data_a_packed16[a_offset + ib].qs[iqs/8]);
+            const uint qb = uint(data_a_packed16[a_offset + ib].qs[iqs/8 + 1]);
+            const vec2 dm = get_dm(ib, a_offset);
+            const vec4 v0 = vec4(qa & 3u, (qa >> 2) & 3u, (qa >> 4) & 3u, (qa >> 6) & 3u);
+            const vec4 v1 = vec4((qa >> 8) & 3u, (qa >> 10) & 3u, (qa >> 12) & 3u, (qa >> 14) & 3u);
+            const vec4 v2 = vec4(qb & 3u, (qb >> 2) & 3u, (qb >> 4) & 3u, (qb >> 6) & 3u);
+            const vec4 v3 = vec4((qb >> 8) & 3u, (qb >> 10) & 3u, (qb >> 12) & 3u, (qb >> 14) & 3u);
+
+            temp[j][n] += dm.x*(dot(bv0, v0) + dot(bv1, v1) + dot(bv2, v2) + dot(bv3, v3) - bs);
+#elif K_PER_ITER == 8
             vec4 v = dequantize4(ib, iqs, a_offset);
             vec4 v2 = dequantize4(ib, iqs+(4/QUANT_R), a_offset);
 
