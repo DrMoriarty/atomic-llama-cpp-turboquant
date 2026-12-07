@@ -1137,6 +1137,9 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    // true when the host-visible device-local heap is a small BAR window (backed by GTT on some drivers), so only small buffers should go there
+    bool prefer_device_local;
+    vk::DeviceSize visible_vram_heap_size = 0;
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
@@ -3641,13 +3644,19 @@ static vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
             }
         } else {
             // use rebar if available, otherwise fallback to device only visible memory
+            // with a small BAR window, only small buffers go there: a nearly full window or a nearly
+            // full VRAM heap makes the driver back the buffer with GTT, which is slow for GPU access
+            const bool window_first = !device->prefer_device_local ||
+                size <= device->visible_vram_heap_size / 4;
+            const vk::MemoryPropertyFlags window_flags = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+            const vk::MemoryPropertyFlags vram_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
             if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal,
+                buf = ggml_vk_create_buffer(device, size, {window_first ? window_flags : vram_flags,
+                                                           window_first ? vram_flags : window_flags,
                                                            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal});
+                buf = ggml_vk_create_buffer(device, size, {window_first ? window_flags : vram_flags,
+                                                           window_first ? vram_flags : window_flags});
             }
         }
     } catch (const vk::SystemError& e) {
@@ -6689,6 +6698,31 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device->subgroup_size = subgroup_props.subgroupSize;
         device->subgroup_size_log2 = uint32_t(log2f(float(device->subgroup_size)));
         device->uma = device->properties.deviceType == vk::PhysicalDeviceType::eIntegratedGpu;
+        {
+            // On GPUs without resizable BAR the host-visible device-local heap is a small BAR window.
+            // Drivers may back buffers with GTT, which makes GPU access go over PCIe, so only small
+            // buffers are placed in the window and big ones go to pure device-local memory.
+            const vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+            vk::DeviceSize vram_heap_size = 0;
+            vk::DeviceSize visible_vram_heap_size = 0;
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+                const vk::MemoryType& mt = mem_props.memoryTypes[i];
+                const vk::MemoryHeap& heap = mem_props.memoryHeaps[mt.heapIndex];
+                const vk::MemoryPropertyFlags dl = vk::MemoryPropertyFlagBits::eDeviceLocal;
+                const vk::MemoryPropertyFlags hv = vk::MemoryPropertyFlagBits::eHostVisible;
+                if ((mt.propertyFlags & dl) && !(mt.propertyFlags & hv)) {
+                    if (heap.size > vram_heap_size) {
+                        vram_heap_size = heap.size;
+                    }
+                } else if ((mt.propertyFlags & dl) && (mt.propertyFlags & hv)) {
+                    if (heap.size > visible_vram_heap_size) {
+                        visible_vram_heap_size = heap.size;
+                        device->visible_vram_heap_size = heap.size;
+                    }
+                }
+            }
+            device->prefer_device_local = vram_heap_size > visible_vram_heap_size;
+        }
         if (sm_builtins) {
             device->shader_core_count = sm_props.shaderSMCount;
         } else if (amd_shader_core_properties2) {
