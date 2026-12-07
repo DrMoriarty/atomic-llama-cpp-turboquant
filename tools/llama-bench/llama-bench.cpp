@@ -1734,7 +1734,8 @@ struct test {
     uint64_t stdev_ns() const { return ::stdev(samples_ns); }
 
     std::vector<double> get_ts() const {
-        int                 n_tokens = n_prompt + n_gen;
+        // for a prompt+gen test samples_ns covers the generation loop only
+        int                 n_tokens = n_gen > 0 ? n_gen : n_prompt;
         std::vector<double> ts;
         std::transform(samples_ns.begin(), samples_ns.end(), std::back_inserter(ts),
                        [n_tokens](uint64_t t) { return 1e9 * n_tokens / t; });
@@ -2718,13 +2719,13 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
-            uint64_t t_start = get_time_ns();
-
+            uint64_t t_prompt_ns = 0;
             if (t.n_prompt > 0) {
                 if (params.progress) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: prompt run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
+                uint64_t t_prompt_start = get_time_ns();
                 bool res = test_prompt(ctx, t.n_prompt, t.n_batch, t.n_threads,
                                        0xa54ff53a5f1d36f1ULL ^ (uint64_t) i);
                 if (!res) {
@@ -2733,12 +2734,17 @@ int llama_bench(int argc, char ** argv) {
                     llama_model_free(lmodel);
                     exit(1);
                 }
+                t_prompt_ns = get_time_ns() - t_prompt_start;
             }
+
+            uint64_t t_ns;
             if (t.n_gen > 0) {
+                // for a prompt+gen test the prompt is only a cache fill: time the generation loop alone
                 if (params.progress) {
                     fprintf(stderr, "llama-bench: benchmark %d/%zu: generation run %d/%d\n", params_idx, params_count,
                             i + 1, params.reps);
                 }
+                uint64_t t_start = get_time_ns();
                 bool res = test_gen(ctx, t.n_gen, t.n_threads,
                                     0x510e527fade682d1ULL ^ (uint64_t) i);
                 if (!res) {
@@ -2747,9 +2753,10 @@ int llama_bench(int argc, char ** argv) {
                     llama_model_free(lmodel);
                     exit(1);
                 }
+                t_ns = get_time_ns() - t_start;
+            } else {
+                t_ns = t_prompt_ns;
             }
-
-            uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
         }
 
