@@ -758,6 +758,8 @@ MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
 #endif
 MUL_MV_MMA_GEN("q1_0",    block_q1_0,    8,     dequantize_q1_0)
 MUL_MV_MMA_GEN("q2_0",    block_q2_0,    4,     dequantize_q2_0)
+MUL_MV_MMA_GEN("pq2_0",   block_pq2_0,   8,     dequantize_pq2_0)
+MUL_MV_MMA_GEN("ptq1_0",  block_ptq1_0,  8,     dequantize_ptq1_0)
 MUL_MV_MMA_GEN("mxfp4",   block_mxfp4,   2,     dequantize_mxfp4)
 MUL_MV_MMA_GEN("nvfp4",   block_nvfp4,   4,     dequantize_nvfp4)
 MUL_MV_MMA_GEN("q2_K",    block_q2_K,    QK_NL, dequantize_q2_K)

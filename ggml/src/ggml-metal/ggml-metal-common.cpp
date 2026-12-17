@@ -106,6 +106,8 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PQ2_0:
+        case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_F8_E4M3:
             return true;
         default:
@@ -142,6 +144,9 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
+            return 4;
+        // measured on M5 Pro: 2 and 3 rows are not faster than mul_mv_ext
+        case GGML_TYPE_PQ2_0:
             return 4;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:

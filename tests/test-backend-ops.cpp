@@ -13244,7 +13244,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
     // multi-node fusion coverage: residual epilogue, shared-quantize cache, elementwise chain, MoE reduce
-    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_TQ4_1S}) {
+    for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_TQ4_1S, GGML_TYPE_PQ2_0, GGML_TYPE_PTQ1_0}) {
         for (int n : {1, 2, 4, 8}) {
             test_cases.emplace_back(new test_mul_mat_residual_fusion(type, 64, n, 256, false));
             test_cases.emplace_back(new test_mul_mat_residual_fusion(type, 64, n, 256, true));
