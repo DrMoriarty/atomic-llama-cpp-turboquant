@@ -122,6 +122,10 @@ int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt) {
     if (type == GGML_TYPE_F8_E4M3) {
         return 32;
     }
+    // kernel_mul_mv_mma_ptq1_0_f32 steps over whole blocks
+    if (type == GGML_TYPE_PTQ1_0) {
+        return ggml_blck_size(type);
+    }
     return ggml_metal_mul_mv_mma_kind(type, rt) == GGML_METAL_MMA_KIND_BLK ? ggml_blck_size(type) : GGML_METAL_MMA_K_CHUNK;
 }
 

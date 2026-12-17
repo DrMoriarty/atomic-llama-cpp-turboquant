@@ -759,7 +759,6 @@ MUL_MV_MMA_GEN("bf16",    bfloat4x4,     1,     dequantize_bf16)
 MUL_MV_MMA_GEN("q1_0",    block_q1_0,    8,     dequantize_q1_0)
 MUL_MV_MMA_GEN("q2_0",    block_q2_0,    4,     dequantize_q2_0)
 MUL_MV_MMA_GEN("pq2_0",   block_pq2_0,   8,     dequantize_pq2_0)
-MUL_MV_MMA_GEN("ptq1_0",  block_ptq1_0,  8,     dequantize_ptq1_0)
 MUL_MV_MMA_GEN("mxfp4",   block_mxfp4,   2,     dequantize_mxfp4)
 MUL_MV_MMA_GEN("nvfp4",   block_nvfp4,   4,     dequantize_nvfp4)
 MUL_MV_MMA_GEN("q2_K",    block_q2_K,    QK_NL, dequantize_q2_K)
@@ -776,3 +775,121 @@ MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
 MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
 
 #undef MUL_MV_MMA_GEN
+
+// the src1 element of weight t of lane pair q in kernel_mul_mv_mma_ptq1_0_f32, in the CPU codec's element order
+inline short mul_mv_mma_ptq1_0_elem(short q, short t) {
+    if (t >= 30) {
+        return 120 + 2*q + (t - 30);
+    }
+    const short b = 6*q + t/5;
+    const short n = t%5;
+    return b < 16 ? n*16 + b : 80 + n*8 + (b - 16);
+}
+
+// few-row mat-mat for PTQ1_0. inside a 128-weight block the K order is permuted so that a lane owns whole packed
+// bytes: lane pair q = fn/2 holds qs bytes 6q .. 6q + 5 (30 trits) and trit q of both qh bytes as weights w[0..31],
+// and MMA step s at MMA-k index fn + e uses w[2s + e]. src1 is read at the same elements, so the dot product is
+// unchanged, and each byte is read and decoded once instead of once per trit.
+template<short NT, short RT>
+kernel void kernel_mul_mv_mma_ptq1_0_f32(
+        constant ggml_metal_kargs_mul_mv_ext & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        device const char * src2,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_mma_nsg;
+
+    const mul_mv_mma_tile tile = mul_mv_mma_tile_init<NT, RT>(args, tgpig, tiisg);
+
+    device const block_ptq1_0 * x[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        x[t] = (device const block_ptq1_0 *) mul_mv_mma_src0_row(tile, args, src0, t);
+    }
+
+    device const float * y[RT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            y[rt][e] = mul_mv_mma_src1_row(tile, args, src1, rt, e);
+        }
+    }
+
+    // B row k = fm at step s is weight 2s + fm%2 of lane pair fm/2
+    short yo[16];
+    FOR_UNROLL (short s = 0; s < 16; ++s) {
+        yo[s] = mul_mv_mma_ptq1_0_elem(tile.fm/2, 2*s + tile.fm%2);
+    }
+
+    const short  q   = tile.fn/2;
+    const ushort p3q = q == 0 ? 1 : (q == 1 ? 3 : (q == 2 ? 9 : 27));
+
+    simdgroup_float8x8 mc[RT][NT];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            mc[rt][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+    }
+
+    const int nb = args.ne00/QK_PTQ1_0;
+
+    for (int ib = sgitg; ib < nb; ib += NSG) {
+        simdgroup_float8x8 mb[RT][16];
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            device const float * y0 = y[rt][0] + ib*QK_PTQ1_0;
+            device const float * y1 = y[rt][1] + ib*QK_PTQ1_0;
+            FOR_UNROLL (short s = 0; s < 16; ++s) {
+                mb[rt][s].thread_elements()[0] = y0[yo[s]];
+                mb[rt][s].thread_elements()[1] = y1[yo[s]];
+            }
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            device const block_ptq1_0 * xb = x[t] + ib;
+            const float d = xb->d;
+
+            // a packed byte is a base-3 fraction of 256: trit n is ((b*3^n & 0xFF)*3) >> 8
+            float w[32];
+            FOR_UNROLL (short i = 0; i < 6; ++i) {
+                ushort v = xb->qs[6*q + i];
+                FOR_UNROLL (short n = 0; n < 5; ++n) {
+                    w[5*i + n] = d*(float((v*3) >> 8) - 1.0f);
+                    v = (v*3) & 0xFF;
+                }
+            }
+            FOR_UNROLL (short r = 0; r < 2; ++r) {
+                const ushort v = (xb->qh[r]*p3q) & 0xFF;
+                w[30 + r] = d*(float((v*3) >> 8) - 1.0f);
+            }
+
+            FOR_UNROLL (short s = 0; s < 16; ++s) {
+                simdgroup_float8x8 ma;
+                ma.thread_elements()[0] = w[2*s + 0];
+                ma.thread_elements()[1] = w[2*s + 1];
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    simdgroup_multiply_accumulate(mc[rt][t], ma, mb[rt][s], mc[rt][t]);
+                }
+            }
+        }
+    }
+
+    float acc[RT][NT][2];
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            acc[rt][t][0] = mc[rt][t].thread_elements()[0];
+            acc[rt][t][1] = mc[rt][t].thread_elements()[1];
+        }
+    }
+
+    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
+}
+
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<1, 1>;
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt2_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<2, 1>;
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt4_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<4, 1>;
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt1_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<1, 2>;
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt2_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<2, 2>;
+template [[host_name("kernel_mul_mv_mma_ptq1_0_f32_nt4_rt2")]] kernel mul_mv_mma_t kernel_mul_mv_mma_ptq1_0_f32<4, 2>;
