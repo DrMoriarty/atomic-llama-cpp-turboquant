@@ -551,7 +551,7 @@ void common_n_cpu_moe_apply(
     std::vector<llama_moe_tensor_info> tensors;
     {
         // hide the probe-load chatter, the real load prints it again
-        common_fit_logger_guard logger_guard(GGML_LOG_LEVEL_ERROR);
+        common_fit_log_scope logger_guard(GGML_LOG_LEVEL_ERROR);
         try {
             tensors = common_moe_tensor_inventory(path_model);
         } catch (const std::exception & e) {
@@ -610,7 +610,7 @@ void common_n_cpu_moe_apply(
 
     std::string layer_desc;
     for (int i = 0; i < n_layers; i++) {
-        pattern_storage.push_back(llm_ffn_exps_block_regex(order[i]));
+        pattern_storage.push_back(llm_ffn_block_regex(order[i], LLM_FFN_EXPS_REGEX));
         overrides[pos + i] = {pattern_storage.back().c_str(), ggml_backend_cpu_buffer_type()};
         layer_desc += string_format("%sblk.%d (%.1f MiB)", i > 0 ? ", " : "", order[i], layer_bytes.at(order[i]) / (1024.0 * 1024.0));
     }

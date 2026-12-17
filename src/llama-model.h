@@ -988,9 +988,6 @@ struct llama_model {
 
     std::vector<llama_layer> layers;
 
-    // prism.hadamard folded-weight transforms (empty when the gguf has no prism.hadamard metadata)
-    llama_hadamard hdmd;
-
     //Dense linear projections for SentenceTransformers models like embeddinggemma
     // For Sentence Transformers models structure see
     // https://sbert.net/docs/sentence_transformer/usage/custom_models.html#structure-of-sentence-transformer-models

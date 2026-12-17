@@ -1850,15 +1850,6 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 // llm_graph_context
 //
 
-ggml_tensor * llm_graph_result::get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot) const {
-    const auto it = hdmd_inputs.find({ cur, rot });
-    return it == hdmd_inputs.end() ? nullptr : it->second;
-}
-
-void llm_graph_result::set_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot, ggml_tensor * res) {
-    hdmd_inputs[{ cur, rot }] = res;
-}
-
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     model            (*params.model),
     hparams          (model.hparams),
