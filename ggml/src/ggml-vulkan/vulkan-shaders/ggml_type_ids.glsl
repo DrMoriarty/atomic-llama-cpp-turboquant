@@ -40,5 +40,9 @@
 #define GGML_TYPE_Q5_CR    49u
 #define GGML_TYPE_Q6_CR    50u
 #define GGML_TYPE_TURBO2_0 51u
+// Prism types
+#define GGML_TYPE_PQ2_0    142u
+#define GGML_TYPE_PTQ1_0   143u
+#define GGML_TYPE_PQ2_0M   145u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

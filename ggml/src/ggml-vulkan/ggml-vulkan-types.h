@@ -678,6 +678,11 @@ static constexpr std::initializer_list<std::array<int, 3>> topk_moe_late_softmax
     { 5, 0, 4 }, // reshape->src[0]  == soft_max
 };
 
+// MoE expert reduce tail built by build_moe_ffn for decode (n_tokens == 1):
+// cont(permute(experts)) is elided and sum_rows reads the strided source directly
+static constexpr std::initializer_list<ggml_op> cont_sum_rows          { GGML_OP_CONT, GGML_OP_SUM_ROWS };
+static constexpr std::initializer_list<std::array<int, 3>> cont_sum_rows_edges { { 1, 0, 0 } };
+
 enum topk_moe_mode {
     TOPK_MOE_EARLY_SOFTMAX,
     TOPK_MOE_EARLY_SOFTMAX_NORM,
@@ -892,6 +897,20 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
+    // Fused K+V projection pair for decode: one launch computes two matvec
+    // outputs that share the f32 activation (q4_K K half + q6_K V half).
+    // Indexed by workgroup size class, reduction mode is baked in at creation.
+    vk_pipeline pipeline_dequant_mul_mat_vec_kv_f32_f32[DMMV_WG_SIZE_COUNT];
+
+    // Wave64-specialized id matvec pipelines, filled per type where the
+    // wave64 mapping measured faster (subgroup_size == 64 devices only).
+    vk_pipeline pipeline_dequant_mul_mat_vec_id64_f32[GGML_TYPE_COUNT];
+
+    // Wave64-specialized plain matvec pipeline for single-column f32-B
+    // decode matvecs (subgroup_size == 64 devices only, creation in
+    // ggml_vk_load_shaders). Null on devices without a measured win.
+    vk_pipeline pipeline_dequant_mul_mat_vec64_f32[GGML_TYPE_COUNT];
+
     // Activation pre-rotation for the TurboQuant rotated matmul path. One
     // pipeline serves TQ3_1S and TQ4_1S: they share the 32-element sign pattern
     // and butterfly, and the shader only touches the activation.
@@ -953,6 +972,9 @@ struct vk_device_struct {
     // [src0 0=fp32,1=fp16][dst]
     vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // fused K + V pair, same indexing as set_rows
+    vk_pipeline pipeline_set_rows_kv_i32[2][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_kv_i64[2][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -1010,6 +1032,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_topk_radix_f32;
     vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
     vk_pipeline pipeline_sum_rows_f32;
+    vk_pipeline pipeline_sum_rows_strided_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
@@ -1115,6 +1138,9 @@ struct vk_device_struct {
     bool disable_host_visible_vidmem;
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
+    // true when the host-visible device-local heap is a small BAR window (backed by GTT on some drivers), so only small buffers should go there
+    bool prefer_device_local = false;
+    vk::DeviceSize visible_vram_heap_size = 0;
     bool xe_fa_support {};
     bool disable_narrow_mul_mat;
 
@@ -1415,6 +1441,9 @@ struct ggml_backend_vk_context {
     int fused_ops_write_mask {};
     topk_moe_mode fused_topk_moe_mode {};
     bool fused_topk_moe_scale {};
+    bool fused_cont_sum_rows {};
+    // the current MUL_MAT is fused with the next one into a K+V projection pair
+    bool fused_mat_vec_pair {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
@@ -1425,6 +1454,9 @@ struct ggml_backend_vk_context {
     vk::QueryPool query_pool;
     std::vector<const char *> query_fusion_names;
     std::vector<int> query_fusion_node_count;
+    // Per-node tensor the perf logger attributes a fused launch to; null means
+    // cgraph->nodes[idx] itself.
+    std::vector<ggml_tensor *> query_anchor_nodes;
     std::vector<ggml_tensor *> query_nodes;
     std::vector<int> query_node_idx;
     int32_t num_queries {};

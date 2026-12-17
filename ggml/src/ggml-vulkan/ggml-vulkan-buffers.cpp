@@ -238,13 +238,19 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
             }
         } else {
             // use rebar if available, otherwise fallback to device only visible memory
+            // with a small BAR window, only small buffers go there: a nearly full window or a nearly
+            // full VRAM heap makes the driver back the buffer with GTT, which is slow for GPU access
+            const bool window_first = !device->prefer_device_local ||
+                size <= device->visible_vram_heap_size / 4;
+            const vk::MemoryPropertyFlags window_flags = vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+            const vk::MemoryPropertyFlags vram_flags = vk::MemoryPropertyFlagBits::eDeviceLocal;
             if (device->allow_sysmem_fallback) {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal,
+                buf = ggml_vk_create_buffer(device, size, {window_first ? window_flags : vram_flags,
+                                                           window_first ? vram_flags : window_flags,
                                                            vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
             } else {
-                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                           vk::MemoryPropertyFlagBits::eDeviceLocal});
+                buf = ggml_vk_create_buffer(device, size, {window_first ? window_flags : vram_flags,
+                                                           window_first ? vram_flags : window_flags});
             }
         }
     } catch (const vk::SystemError& e) {

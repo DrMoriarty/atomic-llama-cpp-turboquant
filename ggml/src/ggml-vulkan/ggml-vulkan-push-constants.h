@@ -517,6 +517,14 @@ struct vk_op_binary_push_constants {
     float param1; float param2; int32_t param3;
 };
 
+// Fused SET_ROWS pair (K + V cache write): shape and strides are shared between
+// the two ops, only the misalign offsets differ.
+struct vk_op_set_rows_kv_push_constants {
+    vk_op_binary_push_constants bin;
+    uint32_t misalign_v;
+};
+static_assert(sizeof(vk_op_set_rows_kv_push_constants) <= 128, "sizeof(vk_op_set_rows_kv_push_constants) must be <= 128");
+
 struct vk_op_concat_push_constants : vk_op_binary_push_constants {};
 
 static_assert(sizeof(vk_op_concat_push_constants) == sizeof(vk_op_binary_push_constants));
@@ -944,6 +952,7 @@ struct vk_op_upscale_push_constants {
 struct vk_op_sum_rows_push_constants
 {
     uint32_t n_cols;
+    uint32_t nb00;
     uint32_t ne01, ne02, ne03;
     uint32_t nb01, nb02, nb03;
     uint32_t nb11, nb12, nb13;
@@ -957,6 +966,7 @@ static vk_op_sum_rows_push_constants vk_op_sum_rows_push_constants_init(const gg
     uint32_t type_size = (uint32_t)ggml_type_size(src->type);
     vk_op_sum_rows_push_constants p = {};
     p.n_cols = (uint32_t)n_cols;
+    p.nb00 = (uint32_t)src->nb[0] / type_size;
     p.ne01 = (uint32_t)src->ne[1];
     p.ne02 = (uint32_t)src->ne[2];
     p.ne03 = (uint32_t)src->ne[3];
