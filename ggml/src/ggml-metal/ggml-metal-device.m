@@ -1573,9 +1573,9 @@ static bool ggml_metal_is_turbo_kv_type(enum ggml_type type) {
     return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
 }
 
-// Prism weight types: the Metal kernels were not ported to the split kernels/ layout yet, run them on the CPU
+// Prism types without any Metal kernels (PQ2_0M is KV-cache-only); PQ2_0 / PTQ1_0 weights are ported
 static bool ggml_metal_is_prism_type(enum ggml_type type) {
-    return type == GGML_TYPE_PQ2_0 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_PQ2_0M;
+    return type == GGML_TYPE_PQ2_0M;
 }
 
 static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
@@ -1630,6 +1630,15 @@ static bool ggml_metal_supports_mul_mat_op(
 static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tdst) {
     if (ggml_metal_is_prism_type(tsrc) || ggml_metal_is_prism_type(tdst)) {
         return false;
+    }
+    if (tdst == GGML_TYPE_PTQ1_0) {
+        return false; // no quantize kernel for PTQ1_0
+    }
+    if (tdst == GGML_TYPE_PQ2_0) {
+        return tsrc == GGML_TYPE_F32;
+    }
+    if (tsrc == GGML_TYPE_PQ2_0 || tsrc == GGML_TYPE_PTQ1_0) {
+        return tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_F16;
     }
     if (tsrc == GGML_TYPE_F8_E4M3) {
         return tdst == GGML_TYPE_F8_E4M3 ||
@@ -2225,7 +2234,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->type != GGML_TYPE_Q5_CR &&
                 op->src[0]->type != GGML_TYPE_Q6_CR &&
                 !ggml_metal_is_turbo_kv_type(op->src[0]->type) &&
-                !ggml_metal_is_prism_type(op->src[0]->type); // no Prism get_rows kernels yet
+                !ggml_metal_is_prism_type(op->src[0]->type);
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
