@@ -292,6 +292,78 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// true if t is a node of this graph that is not a graph output and has exactly one consumer
+static bool ggml_metal_fusion_has_single_use(const ggml_cgraph * gf, const ggml_tensor * t) {
+    if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return false;
+    }
+
+    const size_t pos = ggml_hash_find(&gf->visited_hash_set, t);
+
+    return pos != GGML_HASHSET_FULL && ggml_bitset_get(gf->visited_hash_set.used, pos) && gf->use_counts[pos] == 1;
+}
+
+// MUL + MUL_MAT with the Hadamard hint: the rotation kernel multiplies by the sign vector itself,
+// so the MUL is elided. the MUL output is the flattened rotation input, so the two nodes have
+// different shapes and this is not an elision chain: the structural checks live entirely in this
+// callback (unsafe = true).
+static bool ggml_metal_fusion_check_fwht_signs(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * mul = nodes[0];
+    const ggml_tensor * mm  = nodes[1];
+
+    // the rotation input is a contiguous view of the MUL output
+    const ggml_tensor * in = mm->src[1];
+
+    if (in == nullptr || !ggml_is_contiguous(in)) {
+        return false;
+    }
+
+    // the MUL output is elided, so it and every view between it and the rotation must have
+    // exactly one consumer, the next one of the chain
+    if (!ggml_metal_fusion_has_single_use(gf, mul)) {
+        return false;
+    }
+    for (const ggml_tensor * v = in; v != mul; v = v->view_src) {
+        if (v == nullptr || !ggml_metal_fusion_has_single_use(gf, v)) {
+            return false;
+        }
+    }
+
+    // the MUL output is [n*nrows, 1, 1, 1] and it multiplies by a sign vector of the same length
+    const int64_t n     = mm->ne[0];
+    const int64_t nrows = mm->ne[1];
+
+    if (mul->type != GGML_TYPE_F32 || !ggml_is_contiguous(mul) ||
+        mul->ne[0] != n*nrows || mul->ne[1] != 1 || mul->ne[2] != 1 || mul->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * s = mul->src[1];
+
+    if (x == nullptr || s == nullptr ||
+        x->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(s) ||
+        s->ne[0] != n*nrows || s->ne[1] != 1 || s->ne[2] != 1 || s->ne[3] != 1) {
+        return false;
+    }
+
+    // the kernel needs N floats of threadgroup memory for N >= 512; the optimizer check takes 16 KB
+    // and the op encoder checks the device limit, where a wider rotation keeps the MUL
+    return ggml_metal_op_mul_mat_use_fwht(mm, 16*1024);
+}
+
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
@@ -840,6 +912,8 @@ static const std::vector<ggml_op> ops_snake = { GGML_OP_MUL, GGML_OP_SIN, GGML_O
 
 static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGML_OP_CPY };
 
+static const std::vector<ggml_op> ops_fwht_signs = { GGML_OP_MUL, GGML_OP_MUL_MAT };
+
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
@@ -921,6 +995,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_FWHT_SIGNS, ops_fwht_signs, {}, true, ggml_metal_fusion_check_fwht_signs },
 };
 
 // ---- alloc deps -----------------------------------------------------------

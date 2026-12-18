@@ -2582,13 +2582,19 @@ int ggml_metal_op_pool_1d(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+// the Hadamard rotation of src1, fused with the MUL that multiplies it by a sign vector (n_fuse == 2)
+// or on its own (n_fuse == 1)
+int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx, int n_fuse) {
+    ggml_tensor * op = ctx->node(idx + n_fuse - 1);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
     ggml_tensor * src1 = op->src[1];
+
+    // fused: the rotation reads the MUL's first operand and its sign vector
+    ggml_tensor * x     = n_fuse > 1 ? ctx->node(idx)->src[0] : src1;
+    ggml_tensor * signs = n_fuse > 1 ? ctx->node(idx)->src[1] : nullptr;
 
     const int64_t n = src1->ne[0];
     const int64_t nrows = ggml_nrows(src1);
@@ -2597,12 +2603,13 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
         /*.nrows = */ (int32_t) nrows,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_fwht(lib, n, src1->type);
+    auto pipeline = ggml_metal_library_get_pipeline_fwht(lib, n, src1->type, signs != nullptr);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src1), 1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x), 1);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 2);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(signs ? signs : op->src[0]), 3);
 
     const int th_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
     const int simd_size = 32;
@@ -2611,7 +2618,7 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
         GGML_ASSERT(th_max >= GGML_METAL_FWHT_TG_NT);
         ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, GGML_METAL_FWHT_TG_NT, 1, 1);
 
-        return 1;
+        return n_fuse;
     }
 
     int sg_per_tg = 2;
@@ -2621,7 +2628,7 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
     const int64_t n_tg = (nrows + sg_per_tg - 1) / sg_per_tg;
     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 32*sg_per_tg, 1, 1);
 
-    return 1;
+    return n_fuse;
 }
 
 int ggml_metal_op_pool_2d(ggml_metal_op_t ctx, int idx) {
@@ -2901,7 +2908,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
-        return ggml_metal_op_fwht(ctx, idx);
+        return ggml_metal_op_fwht(ctx, idx, 1);
     }
 
     // fork: ConvRot weights (Q8_CR / Q5_CR / Q6_CR) - rotate src1 with kernel_convrot into the
@@ -5028,6 +5035,20 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
+        }
+
+        // Hadamard rotation of the signed activation: the rotation kernel multiplies by the signs
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_FWHT_SIGNS) {
+            const ggml_tensor * mm = ctx->node(idx + n_fuse - 1);
+            const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+            if (ggml_metal_op_mul_mat_use_fwht(mm, props_dev->max_theadgroup_memory_size)) {
+                ctx->count_fusions(fusion);
+                return ggml_metal_op_fwht(ctx, idx, n_fuse);
+            }
+
+            // the rotation does not run on this device, keep the MUL
+            n_fuse = 1;
         }
     }
 

@@ -7288,6 +7288,67 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// MUL by a sign vector + Hadamard-hinted MUL_MAT: the Metal backend runs the rotation on the
+// MUL's first operand and its sign vector, so the MUL output is elided
+struct test_mul_mat_hadamard_signs : public test_mul_mat_hadamard {
+    const bool extra_use; // a second consumer of the MUL output, which must keep the MUL in the graph
+
+    test_mul_mat_hadamard_signs(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
+            int64_t m = 32, int64_t n = 32, int64_t k = 32, bool extra_use = false)
+        : test_mul_mat_hadamard(type_a, type_b, m, n, k), extra_use(extra_use) {}
+
+    std::string vars() override {
+        return test_mul_mat_hadamard::vars() + ",extra_use=" + std::to_string(extra_use);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k*n);
+
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(s, "signs");
+
+        // the graph multiplies the flattened activation by the sign vector, then rotates it
+        ggml_tensor * x = ggml_mul(ctx, ggml_reshape_2d(ctx, b, k*n, 1), s);
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, ggml_reshape_2d(ctx, x, k, n));
+        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_set_name(out, "out");
+
+        if (extra_use) {
+            out = ggml_add(ctx, out, ggml_reshape_2d(ctx, x, k, n));
+            ggml_set_name(out, "out2");
+        }
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_hadamard::initialize_tensors(ctx);
+
+        ggml_tensor * s = ggml_get_tensor(ctx, "signs");
+        std::vector<float> data(ggml_nelements(s));
+        std::default_random_engine rng(1234);
+        std::uniform_int_distribution<int> dist(0, 1);
+        for (auto & v : data) {
+            v = dist(rng) ? 1.0f : -1.0f;
+        }
+        ggml_backend_tensor_set(s, data.data(), 0, data.size()*sizeof(float));
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_HADAMARD_SIGNS";
+    }
+
+    // the fusion needs both nodes in one graph, the harness runs node by node otherwise
+    bool run_whole_graph() override { return true; }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations), or with prec = GGML_PREC_Q4 the W4A4 path requested by the graph
 struct test_mul_mat_w4a8 : public test_mul_mat {
     const ggml_prec prec;
@@ -14879,6 +14940,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
+
+    // FWHT fused with the sign multiplication
+    for (int n_rows : { 1, 4, 12, 32 }) {
+        for (int n : { 64, 128, 256, 512, 1024, 4096 }) {
+            test_cases.emplace_back(new test_mul_mat_hadamard_signs(GGML_TYPE_F32, GGML_TYPE_F32, n, n_rows, n));
+        }
+    }
+    // a second consumer of the MUL output must keep the MUL in the graph
+    test_cases.emplace_back(new test_mul_mat_hadamard_signs(GGML_TYPE_F32, GGML_TYPE_F32, 512, 4, 512, true));
+    test_cases.emplace_back(new test_mul_mat_hadamard_signs(GGML_TYPE_F32, GGML_TYPE_F32, 128, 3, 128, true));
+    // rotation widths the FWHT kernels do not take: the MUL stays in the graph
+    test_cases.emplace_back(new test_mul_mat_hadamard_signs(GGML_TYPE_F32, GGML_TYPE_F32, 32, 1, 32));
+    test_cases.emplace_back(new test_mul_mat_hadamard_signs(GGML_TYPE_F32, GGML_TYPE_F32, 8192, 1, 8192));
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {

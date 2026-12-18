@@ -156,6 +156,7 @@
 #define FC_TURBO_WHT                   3000
 #define FC_TURBO_FLASH_P1              3100
 #define FC_TURBO_FLASH_P2              3200
+#define FC_FWHT                        3300
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8

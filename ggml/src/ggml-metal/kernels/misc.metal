@@ -542,11 +542,15 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
+// set when the rotation also multiplies by a sign vector (MUL + MUL_MAT fusion)
+constant bool FC_fwht_has_signs [[function_constant(FC_FWHT + 0)]];
+
 template<int N, typename src_t>
 kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -571,6 +575,9 @@ kernel void kernel_fwht(
     float reg[NE];
     for (int i = 0; i < NE; i++) {
         reg[i] = float(src[i*NW + lane])*scale;
+        if (FC_fwht_has_signs) {
+            reg[i] *= signs[r*N + i*NW + lane];
+        }
     }
     for (int i = 1; i < NW; i *= 2) {
         for (int j = 0; j < NE; j++) {
@@ -607,6 +614,7 @@ kernel void kernel_fwht_tg(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -632,6 +640,9 @@ kernel void kernel_fwht_tg(
     float reg[NE];
     for (int i = 0; i < NE; i++) {
         reg[i] = float(src[i*NT + tid])*scale;
+        if (FC_fwht_has_signs) {
+            reg[i] *= signs[r*N + i*NT + tid];
+        }
     }
 
     for (int i = 1; i < NW; i *= 2) {
