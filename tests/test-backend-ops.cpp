@@ -16863,6 +16863,50 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {4, 1},  512, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16, {0, 1, 2, 3}, true, true));
     test_cases.emplace_back(new test_flash_attn_ext(64,  64,  4, {1, 1},  512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true, true));
 
+    // FLASH_ATTN_EXT: mixed K/V types, decode (vec kernels) and prefill (non-vec kernels).
+    // The KV cache pads a turbo head to the next multiple of 128, so the turbo side can be wider.
+    for (ggml_type type_other : {GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0}) {
+        for (int hs : { 64, 128, 256 }) {
+            for (int nb : { 1, 32 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, type_other));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_other, GGML_TYPE_F16));
+            }
+        }
+        test_cases.emplace_back(new test_flash_attn_ext(192, 192, 4, {4, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, type_other));
+        test_cases.emplace_back(new test_flash_attn_ext(192, 192, 4, {4, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, type_other, GGML_TYPE_F16));
+    }
+    // K > V pairs
+    for (std::array<int64_t, 2> hk_hv : { std::array<int64_t, 2>{96, 64}, {128, 96}, {192, 128}, {320, 256}, {576, 512} }) {
+        for (int nb : { 1, 32 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hk_hv[0], hk_hv[1], 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(hk_hv[0], hk_hv[1], 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_F16));
+        }
+    }
+
+    // FLASH_ATTN_EXT: mixed K/V types at the remaining instantiated head sizes
+    // the test pads a turbo head to its 128-wide block, as the KV cache does
+    for (ggml_type type_other : {GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0}) {
+        for (int hs : { 32, 96, 512 }) {
+            for (int nb : { 1, 32 }) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, type_other));
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_other, GGML_TYPE_F16));
+            }
+        }
+    }
+    for (int hs : { 320, 576 }) {
+        for (int nb : { 1, 32 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0));
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {4, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_F16));
+        }
+    }
+    // turbo side padded to 128 by the KV cache, F16 head not a multiple of 32 (non-vec kernels only)
+    for (ggml_type type_turbo : {GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0}) {
+        for (int hs : { 32, 40, 48, 72, 80, 96, 112 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, 128, 4, {4, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, type_turbo));
+            test_cases.emplace_back(new test_flash_attn_ext(128, hs, 4, {4, 1}, 512, 1, true, false, 0, 0, GGML_PREC_F32, type_turbo, GGML_TYPE_F16));
+        }
+    }
+
     // large-KV F16 cases (Qwen3.6-27B geometry and a llama-class control): the upstream matrix
     // stops at kv=1024, blind to long-context FA bugs (e.g. the oneDNN SDPA ordering race on BMG).
     for (int64_t kv : { 4096, 16384 }) {

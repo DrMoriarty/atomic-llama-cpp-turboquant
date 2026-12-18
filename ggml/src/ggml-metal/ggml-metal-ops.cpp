@@ -3560,11 +3560,14 @@ bool ggml_metal_op_flash_attn_ext_use_vec(const ggml_tensor * op) {
     const auto is_turbo = [](ggml_type t) {
         return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0;
     };
-    if ((ktype != vtype || is_turbo(ktype) || is_turbo(vtype)) && ne00 > 512 && ne00 % 32 == 0) {
+    // fork: a turbo K pads the query head to its own 128-aligned row width, so the V head is the one that
+    // can fail the vec kernels' 32-element granularity
+    const int64_t ne20 = op->src[2]->ne[0];
+    if ((ktype != vtype || is_turbo(ktype) || is_turbo(vtype)) && ne00 > 512 && ne00 % 32 == 0 && ne20 % 32 == 0) {
         return true;
     }
 
-    return (ne01 < 20) && (ne00 % 32 == 0);
+    return (ne01 < 20) && (ne00 % 32 == 0) && (ne20 % 32 == 0);
 }
 
 // TurboFlash: two-pass fused asymmetric attention for turbo3 V decode
@@ -3654,6 +3657,11 @@ static bool ggml_metal_op_flash_attn_ext_use_tensor(const ggml_tensor * op, bool
     // few heads and small batches do not fill the GPU - the 8x8 simdgroup kernel is faster there
     // TODO: tune per device
     if (((ne01 + nqptg - 1)/nqptg)*ne02*ne03*dk < 8192) {
+        return false;
+    }
+
+    // fork: the tensor kernels read V in the K type, so they take K/V pairs of one type only
+    if (op->src[1]->type != op->src[2]->type) {
         return false;
     }
 
@@ -4049,21 +4057,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
 
-    // Allow asymmetric K/V quantization for supported mixed pairs
-    {
-        const ggml_type type_k = op->src[1]->type;
-        const ggml_type type_v = op->src[2]->type;
-        if (type_k != type_v) {
-            const bool k_is_turbo = (type_k == GGML_TYPE_TURBO2_0 || type_k == GGML_TYPE_TURBO3_0 || type_k == GGML_TYPE_TURBO4_0);
-            const bool v_is_turbo = (type_v == GGML_TYPE_TURBO2_0 || type_v == GGML_TYPE_TURBO3_0 || type_v == GGML_TYPE_TURBO4_0);
-            const bool k_is_q8 = (type_k == GGML_TYPE_Q8_0);
-            const bool v_is_q8 = (type_v == GGML_TYPE_Q8_0);
-            const bool supported = (k_is_turbo && v_is_turbo) ||
-                                   (k_is_q8 && v_is_turbo) ||
-                                   (k_is_turbo && v_is_q8);
-            GGML_ASSERT(supported && "asymmetric K/V types only supported for turbo and q8_0 mixed pairs");
-        }
-    }
+    // mixed K/V types need a kernel for the pair and the head sizes
+    GGML_ASSERT(op->src[1]->type == op->src[2]->type ||
+                ggml_metal_flash_attn_ext_pair_ok(op->src[1]->type, op->src[2]->type, ne10, ne20));
 
     //GGML_ASSERT(ggml_are_same_shape (src1, src2));
     GGML_ASSERT(ne11 == ne21);
@@ -4663,7 +4659,10 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3) ? 1 : 0;
+        // fork: a mixed K/V pair reads both sides in their own types, so a quantized V needs the scratch too
+        const bool need_scratch_v = op->src[1]->type != op->src[2]->type &&
+                                    (ggml_is_quantized(op->src[2]->type) || op->src[2]->type == GGML_TYPE_F8_E4M3);
+        const int need_scratch = (ggml_is_quantized(kv_type) || kv_type == GGML_TYPE_F8_E4M3 || need_scratch_v) ? 1 : 0;
 
         // shared memory layout (halfs unless noted):
         //   queries/attn/result: Q*(DK + 2*PAD2(DV,64) + 4*C)
@@ -4841,8 +4840,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_op_concurrency_reset(ctx);
         }
 
-        // note: for simplicity assume the K is larger or equal than V
-        GGML_ASSERT(ne10 >= ne20);
+        // note: the kernel keeps DK and DV apart, a V head larger than the K head is fine
 
         // shared memory layout (halfs unless noted):
         //   queries:      Q*NSG*PAD2(ne00, 128)

@@ -68,6 +68,12 @@ int ggml_metal_mul_mv_mma_rt(const struct ggml_tensor * op);
 // the weights of K per simdgroup step of the few-row MMA kernel for a src0 type and rt src1 tiles, 0 if none takes the type
 int64_t ggml_metal_mul_mv_mma_k_step(enum ggml_type type, int rt);
 
+// the TurboQuant KV cache types
+bool ggml_metal_type_is_turbo_kv(enum ggml_type type);
+
+// flash attention support for a K/V pair of different types at head sizes dk, dv
+bool ggml_metal_flash_attn_ext_pair_ok(enum ggml_type type_k, enum ggml_type type_v, int64_t dk, int64_t dv);
+
 #ifdef __cplusplus
 }
 #endif

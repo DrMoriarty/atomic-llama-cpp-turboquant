@@ -1568,11 +1568,6 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
     }
 }
 
-// TurboQuant KV cache types (fork)
-static bool ggml_metal_is_turbo_kv_type(enum ggml_type type) {
-    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
-}
-
 // Prism types without any Metal kernels (PQ2_0M is KV-cache-only); PQ2_0 / PTQ1_0 weights are ported
 static bool ggml_metal_is_prism_type(enum ggml_type type) {
     return type == GGML_TYPE_PQ2_0M;
@@ -2004,6 +1999,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->ne[0] != 576) {
                 return false;
             }
+            // fork: a K/V pair of different types has its own kernel instantiations
+            if (op->src[1]->type != op->src[2]->type) {
+                return has_simdgroup_mm &&
+                    ggml_metal_flash_attn_ext_pair_ok(op->src[1]->type, op->src[2]->type, op->src[1]->ne[0], op->src[2]->ne[0]);
+            }
             // the kernels exist for K == V and for these K > V pairs only
             if (op->src[1]->ne[0] != op->src[2]->ne[0] &&
                 !(op->src[1]->ne[0] ==  96 && op->src[2]->ne[0] ==  64) &&
@@ -2013,16 +2013,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 !(op->src[1]->ne[0] == 576 && op->src[2]->ne[0] == 512)) {
                 return false;
             }
-            // TurboQuant KV (fork): asymmetric K/V is allowed for turbo x turbo and q8_0 x turbo pairs
-            if (ggml_metal_is_turbo_kv_type(op->src[1]->type) || ggml_metal_is_turbo_kv_type(op->src[2]->type)) {
-                const bool k_is_turbo = ggml_metal_is_turbo_kv_type(op->src[1]->type);
-                const bool v_is_turbo = ggml_metal_is_turbo_kv_type(op->src[2]->type);
-                const bool k_is_q8    = op->src[1]->type == GGML_TYPE_Q8_0;
-                const bool v_is_q8    = op->src[2]->type == GGML_TYPE_Q8_0;
-                if (!((k_is_turbo && v_is_turbo) || (k_is_q8 && v_is_turbo) || (k_is_turbo && v_is_q8))) {
-                    return false;
-                }
-                // head sizes with both a vec and a non-vec turbo kernel instantiation (kernels/fa_turbo*.metal)
+            // TurboQuant KV (fork): head sizes with both a vec and a non-vec turbo kernel instantiation (kernels/fa_turbo*.metal)
+            if (ggml_metal_type_is_turbo_kv(op->src[1]->type)) {
                 const int64_t dk = op->src[1]->ne[0];
                 const int64_t dv = op->src[2]->ne[0];
                 const bool dk_dv_big = (dk == 128 && dv == 128) ||
@@ -2032,12 +2024,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                                        (dk == 320 && dv == 256) ||
                                        (dk == 512 && dv == 512) ||
                                        (dk == 576 && dv == 512);
-                const bool dk_dv_small = (dk == 32 && dv == 32) || (dk == 64 && dv == 64) || (dk == 96 && dv == 96);
-                if (!(dk_dv_big || (dk_dv_small && !(k_is_turbo && v_is_turbo)))) {
+                if (!dk_dv_big) {
                     return false;
                 }
-            } else if (op->src[1]->type != op->src[2]->type) {
-                return false;
             }
             {
                 // fork: any turbo K or V needs head sizes divisible by 32 (no non-32 turbo FA instances)
@@ -2169,7 +2158,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_MUL_MAT:
             // TurboQuant KV types (fork) are only read by FLASH_ATTN_EXT, there are no mul_mat kernels for them
-            if (ggml_metal_is_turbo_kv_type(op->src[0]->type)) {
+            if (ggml_metal_type_is_turbo_kv(op->src[0]->type)) {
                 return false;
             }
             // ConvRot weights (fork): rotate src1 with kernel_convrot, then run the base type matmul
@@ -2200,7 +2189,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     has_simdgroup_reduction, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
-            if (ggml_metal_is_turbo_kv_type(op->src[0]->type)) {
+            if (ggml_metal_type_is_turbo_kv(op->src[0]->type)) {
                 return false;
             }
             if (op->src[0]->type == GGML_TYPE_Q8_CR ||
@@ -2233,7 +2222,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 op->src[0]->type != GGML_TYPE_Q8_CR &&
                 op->src[0]->type != GGML_TYPE_Q5_CR &&
                 op->src[0]->type != GGML_TYPE_Q6_CR &&
-                !ggml_metal_is_turbo_kv_type(op->src[0]->type) &&
+                !ggml_metal_type_is_turbo_kv(op->src[0]->type) &&
                 !ggml_metal_is_prism_type(op->src[0]->type);
         case GGML_OP_SET_ROWS:
             {

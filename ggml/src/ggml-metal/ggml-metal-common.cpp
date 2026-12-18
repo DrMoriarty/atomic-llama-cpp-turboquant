@@ -642,3 +642,69 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
         }
     }
 }
+
+// TurboQuant KV cache types (fork)
+bool ggml_metal_type_is_turbo_kv(enum ggml_type type) {
+    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
+}
+
+// the head sizes with flash attention kernels for a K/V pair of different types
+// keep in sync with the instantiations in kernels/fa_*.metal and kernels/fa_vec_*.metal
+bool ggml_metal_flash_attn_ext_pair_ok(enum ggml_type type_k, enum ggml_type type_v, int64_t dk, int64_t dv) {
+    if (type_k == type_v) {
+        return false;
+    }
+
+    const bool k_f16   = type_k == GGML_TYPE_F16;
+    const bool v_f16   = type_v == GGML_TYPE_F16;
+    const bool k_q8    = type_k == GGML_TYPE_Q8_0;
+    const bool v_q8    = type_v == GGML_TYPE_Q8_0;
+    const bool k_turbo = ggml_metal_type_is_turbo_kv(type_k);
+    const bool v_turbo = ggml_metal_type_is_turbo_kv(type_v);
+
+    // the K > V pairs that exist for every type
+    const bool k_gt_v = (dk ==  96 && dv ==  64) ||
+                        (dk == 128 && dv ==  96) ||
+                        (dk == 192 && dv == 128) ||
+                        (dk == 320 && dv == 256) ||
+                        (dk == 576 && dv == 512);
+
+    if ((k_f16 && v_q8) || (k_q8 && v_f16)) {
+        const bool square = dk == dv && (dk == 32 || dk == 64 || dk == 96 || dk == 128 || dk == 192 || dk == 256 || dk == 320 || dk == 512 || dk == 576);
+        return square || k_gt_v;
+    }
+
+    if ((k_f16 && v_turbo) || (k_turbo && v_f16)) {
+        // the KV cache pads a turbo head to the next multiple of 128, the other side keeps its head size
+        const int64_t d_turbo = k_turbo ? dk : dv;
+        const int64_t d_f16   = k_turbo ? dv : dk;
+        switch (d_f16) {
+            case 32: case 40: case 48: case 64: case 72: case 80: case 96: case 112: case 128:
+                return d_turbo == 128;
+            case 192: case 256:
+                return d_turbo == 256;
+            case 512:
+                return d_turbo == 512;
+            default:
+                return false;
+        }
+    }
+
+    if (!k_turbo && !v_turbo) {
+        return false;
+    }
+
+    const bool big   = (dk == 128 && dv == 128) || (dk == 192 && dv == 192) || (dk == 192 && dv == 128) ||
+                       (dk == 256 && dv == 256) || (dk == 320 && dv == 256) || (dk == 512 && dv == 512) ||
+                       (dk == 576 && dv == 512);
+    const bool small = (dk == 32 && dv == 32) || (dk == 64 && dv == 64) || (dk == 96 && dv == 96);
+
+    // turbo x turbo and q8_0 x turbo, as before
+    if (k_turbo && v_turbo) {
+        return big;
+    }
+    if ((k_q8 && v_turbo) || (k_turbo && v_q8)) {
+        return big || small;
+    }
+    return false;
+}
