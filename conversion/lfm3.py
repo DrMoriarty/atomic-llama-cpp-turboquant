@@ -63,6 +63,17 @@ class LFM3Model(TextModel):
             "{{- '<|im_start|>assistant\\n" + ("<think></think>" if think else "") + "<|audio_start|>' -}}"
         )
 
+    def get_tokenizer(self):
+        # a transformers 5 checkpoint declares TokenizersBackend and lists extra_special_tokens, the pinned
+        # transformers 4 knows neither; the generic fast tokenizer reads the same tokenizer.json
+        config_file = self.dir_model / "tokenizer_config.json"
+        if config_file.is_file():
+            with open(config_file, encoding="utf-8") as f:
+                if json.load(f).get("tokenizer_class") == "TokenizersBackend":
+                    from transformers import PreTrainedTokenizerFast
+                    return PreTrainedTokenizerFast.from_pretrained(self.dir_model, extra_special_tokens={})
+        return super().get_tokenizer()
+
     def set_vocab(self):
         super().set_vocab()
         # hparams hold the merged text config, the checkpoint's own model_type is in config.json
