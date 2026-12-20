@@ -119,6 +119,7 @@ struct llama_model_loader {
     } lazy;
 
     llama_files files;
+    bool has_variants = false; // some tensors come from tensor variant files
     llama_ftype ftype;
     llama_fver  fver;
 
@@ -187,7 +188,8 @@ struct llama_model_loader {
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p);
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * tensor_variants);
 
     template<typename T>
     typename std::enable_if<std::is_integral<T>::value, bool>::type
@@ -245,6 +247,8 @@ struct llama_model_loader {
     void done_getting_tensors(bool partial = false) const;
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);
+
+    void apply_tensor_variants(const char * path);
 
     // byte range within a mapped file
     struct mapping_range {

@@ -383,6 +383,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        const char * tensor_variants; // file mapping tensor name patterns to alternative GGUF files
     };
 
     struct llama_sampler_seq_config {
@@ -504,6 +505,7 @@ extern "C" {
         const enum ggml_type * target_exclude;                      // pointer to excluded GGML_TYPEs
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
+        const char * tensor_stats;                                  // JSONL file for per-tensor quantization errors, NULL to disable
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {

@@ -11,8 +11,10 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <future>
 #include <regex>
+#include <sstream>
 #include <unordered_set>
 
 static const size_t kiB = 1024;
@@ -554,7 +556,8 @@ llama_model_loader::llama_model_loader(
         bool no_alloc,
         bool load_mtp,
         const llama_model_kv_override * param_overrides_p,
-        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p)
+        const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
+        const char * tensor_variants)
         : metadata(meta), set_tensor_data(set_tensor_data), set_tensor_data_ud(set_tensor_data_ud) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
@@ -767,7 +770,14 @@ llama_model_loader::llama_model_loader(
         if (files.size() > 1) {
             LLAMA_LOG_INFO("%s: additional %zu GGUFs metadata loaded.\n", __func__, files.size() - 1);
         }
+
+        if (tensor_variants != nullptr) {
+            apply_tensor_variants(tensor_variants);
+        }
     } else if (file != nullptr) {
+        if (tensor_variants != nullptr) {
+            throw std::runtime_error(format("%s: tensor variants need a model path", __func__));
+        }
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
             /*.no_alloc = */ true,
@@ -805,6 +815,9 @@ llama_model_loader::llama_model_loader(
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
         }
     } else {
+        if (tensor_variants != nullptr) {
+            throw std::runtime_error(format("%s: tensor variants need a model path", __func__));
+        }
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
@@ -937,6 +950,267 @@ llama_model_loader::llama_model_loader(
     this->check_tensors = check_tensors;
     this->no_alloc = no_alloc;
     this->load_mtp = load_mtp;
+}
+
+static std::string path_dir(const std::string & path) {
+    const size_t pos = path.find_last_of("/\\");
+    return pos == std::string::npos ? "" : path.substr(0, pos + 1);
+}
+
+static bool path_is_absolute(const std::string & path) {
+    return !path.empty() && (path[0] == '/' || path[0] == '\\' || (path.size() > 1 && path[1] == ':'));
+}
+
+// redirect tensors to other GGUF files of the same model: '<pattern> <file>' lines, the first match wins
+void llama_model_loader::apply_tensor_variants(const char * path) {
+    const std::string rules_path(path);
+
+    has_variants = true;
+
+    std::ifstream f(rules_path);
+    if (!f) {
+        throw std::runtime_error(format("apply_tensor_variants: failed to open '%s'", rules_path.c_str()));
+    }
+
+    struct rule {
+        std::string pattern;
+        std::string file;
+        std::regex re;
+        bool is_regex = false;
+        size_t n_matched = 0;
+    };
+
+    const std::string dir = path_dir(rules_path);
+
+    std::vector<rule> rules;
+    std::string line;
+    for (size_t n_line = 1; std::getline(f, line); n_line++) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) {
+            line.resize(hash);
+        }
+
+        std::istringstream is(line);
+        std::string pattern;
+        if (!(is >> pattern)) {
+            continue;
+        }
+
+        std::string file;
+        std::getline(is, file);
+        const size_t first = file.find_first_not_of(" \t\r");
+        const size_t last  = file.find_last_not_of(" \t\r");
+        if (first == std::string::npos) {
+            throw std::runtime_error(format("apply_tensor_variants: %s:%zu: no file for tensor pattern '%s'", rules_path.c_str(), n_line, pattern.c_str()));
+        }
+        file = file.substr(first, last - first + 1);
+
+        rule r;
+        r.pattern = pattern;
+        r.file    = path_is_absolute(file) ? file : dir + file;
+        // a pattern without regex syntax is an exact tensor name
+        r.is_regex = pattern.find_first_of("()[]{}*+?|^$\\") != std::string::npos;
+        if (r.is_regex) {
+            try {
+                r.re = pattern;
+            } catch (const std::regex_error & e) {
+                throw std::runtime_error(format("apply_tensor_variants: %s:%zu: invalid pattern '%s': %s", rules_path.c_str(), n_line, pattern.c_str(), e.what()));
+            }
+        }
+        rules.push_back(std::move(r));
+    }
+
+    if (rules.empty()) {
+        throw std::runtime_error(format("apply_tensor_variants: '%s' has no rules", rules_path.c_str()));
+    }
+
+    struct variant_file {
+        struct gguf_context * gguf = nullptr; // not owned when the file is the base model
+        gguf_context_ptr owner;
+        struct ggml_context * meta = nullptr;
+        uint16_t idx = 0;
+    };
+
+    std::map<std::string, variant_file> variants;
+
+    auto open_variant = [&](const std::string & file) -> const variant_file & {
+        auto it = variants.find(file);
+        if (it != variants.end()) {
+            return it->second;
+        }
+
+        variant_file vf;
+
+        if (files[0]->path() == file) {
+            vf.gguf = metadata;
+            vf.meta = contexts[0].get();
+            return variants.emplace(file, std::move(vf)).first->second;
+        }
+
+        struct ggml_context * ctx = nullptr; // still owned by contexts, not set by gguf on failure
+        struct gguf_init_params params = {
+            /*.no_alloc = */ true,
+            /*.ctx      = */ &ctx,
+        };
+        gguf_context_ptr gguf { gguf_init_from_file(file.c_str(), params) };
+        if (!gguf) {
+            throw std::runtime_error(format("apply_tensor_variants: failed to load tensor variant file '%s'", file.c_str()));
+        }
+
+        const int64_t arch_id = gguf_find_key(gguf.get(), llm_kv(LLM_KV_GENERAL_ARCHITECTURE).c_str());
+        if (arch_id < 0 || arch_name != gguf_get_val_str(gguf.get(), arch_id)) {
+            throw std::runtime_error(format("apply_tensor_variants: tensor variant file '%s' is not a %s model", file.c_str(), arch_name.c_str()));
+        }
+        for (const enum llm_kv kid : { LLM_KV_SPLIT_NO, LLM_KV_SPLIT_COUNT, LLM_KV_SPLIT_TENSORS_COUNT }) {
+            if (gguf_find_key(gguf.get(), llm_kv(kid).c_str()) >= 0) {
+                throw std::runtime_error(format("apply_tensor_variants: tensor variant file '%s' is a split", file.c_str()));
+            }
+        }
+
+        // mmap places tensors at their file offsets, so the data section must be aligned in the file too
+        const size_t tensor_align = ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+        if (use_mmap && gguf_get_data_offset(gguf.get()) % tensor_align != 0) {
+            throw std::runtime_error(format("apply_tensor_variants: GGUF data section of tensor variant file '%s' at file offset %zu is not %zu byte aligned, cannot mmap",
+                file.c_str(), gguf_get_data_offset(gguf.get()), tensor_align));
+        }
+
+        // Hadamard-folded weights need model-level metadata, so it must be the same in every file
+        const std::string prefix = "prism.hadamard.";
+        for (int pass = 0; pass < 2; pass++) {
+            const struct gguf_context * a = pass == 0 ? metadata : gguf.get();
+            const struct gguf_context * b = pass == 0 ? gguf.get() : metadata;
+            for (int64_t i = 0; i < gguf_get_n_kv(a); i++) {
+                const std::string key = gguf_get_key(a, i);
+                if (key.compare(0, prefix.size(), prefix) != 0) {
+                    continue;
+                }
+                const int64_t j = gguf_find_key(b, key.c_str());
+                if (j < 0 || gguf_kv_to_str(a, i) != gguf_kv_to_str(b, j)) {
+                    throw std::runtime_error(format("apply_tensor_variants: tensor variant file '%s' has a different '%s' than the model", file.c_str(), key.c_str()));
+                }
+            }
+        }
+
+        files.emplace_back(new llama_file(file.c_str(), "rb", use_direct_io));
+        contexts.emplace_back(ctx);
+
+        vf.gguf = gguf.get();
+        vf.owner = std::move(gguf);
+        vf.meta = ctx;
+        vf.idx  = files.size() - 1;
+
+        return variants.emplace(file, std::move(vf)).first->second;
+    };
+
+    // the scales of a weight follow the weight, a rule never picks them one by one
+    // the name of a scale is the name of its weight with '.weight' replaced, see llama_model_base::create_tensor
+    const auto is_companion = [this](const std::string & name) {
+        for (const char * suffix : { ".scale", ".input_scale" }) {
+            const size_t n = strlen(suffix);
+            if (name.size() > n + 7 && name.compare(name.size() - n, n, suffix) == 0 &&
+                    weights_map.count(name.substr(0, name.size() - n) + ".weight") > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const auto scale_name = [](const std::string & name, const char * suffix) {
+        return name.compare(name.size() - 7, 7, ".weight") == 0 ? name.substr(0, name.size() - 7) + suffix : name + suffix;
+    };
+
+    // take a tensor from the variant file, a tensor that only the base has is dropped
+    const auto redirect = [&](const std::string & name, const variant_file & vf) {
+        const auto it = weights_map.find(name);
+        if (it == weights_map.end()) {
+            return;
+        }
+
+        ggml_tensor * cur = ggml_get_tensor(vf.meta, name.c_str());
+        if (cur == nullptr) {
+            throw std::runtime_error(format("apply_tensor_variants: tensor '%s' not found in '%s'", name.c_str(), files[vf.idx]->path()));
+        }
+        if (!ggml_are_same_shape(cur, it->second.tensor)) {
+            throw std::runtime_error(format("apply_tensor_variants: tensor '%s' has shape %s in '%s', but %s in the model",
+                name.c_str(), llama_format_tensor_shape(cur).c_str(), files[vf.idx]->path(),
+                llama_format_tensor_shape(it->second.tensor).c_str()));
+        }
+
+        n_elements -= ggml_nelements(it->second.tensor);
+        n_bytes    -= ggml_nbytes(it->second.tensor);
+        n_elements += ggml_nelements(cur);
+        n_bytes    += ggml_nbytes(cur);
+
+        it->second = llama_tensor_weight(files[vf.idx].get(), vf.idx, vf.gguf, cur);
+    };
+
+    std::vector<std::pair<std::string, const variant_file *>> redirected;
+
+    for (const auto & it : weights_map) {
+        const std::string & name = it.first;
+
+        if (is_companion(name)) {
+            continue;
+        }
+
+        rule * r = nullptr;
+        for (auto & cur : rules) {
+            if (cur.is_regex ? std::regex_match(name, cur.re) : cur.pattern == name) {
+                r = &cur;
+                break;
+            }
+        }
+        if (r == nullptr) {
+            continue;
+        }
+        r->n_matched++;
+
+        const variant_file & vf = open_variant(r->file);
+
+        const ggml_tensor * cur = ggml_get_tensor(vf.meta, name.c_str());
+        if (cur == nullptr) {
+            throw std::runtime_error(format("apply_tensor_variants: tensor '%s' not found in '%s'", name.c_str(), r->file.c_str()));
+        }
+        if (cur->type == GGML_TYPE_PQ2_0 || cur->type == GGML_TYPE_PTQ1_0 || cur->type == GGML_TYPE_PQ2_0M) {
+            throw std::runtime_error(format("apply_tensor_variants: tensor '%s' has type %s, which needs Hadamard-folded weights and is not supported here",
+                name.c_str(), ggml_type_name(cur->type)));
+        }
+        if (ggml_needs_scale(cur->type)) {
+            // the loader never adds a scale that the model file does not have
+            const std::string sname = scale_name(name, ".scale");
+            if (ggml_get_tensor(vf.meta, sname.c_str()) == nullptr || weights_map.find(sname) == weights_map.end()) {
+                throw std::runtime_error(format("apply_tensor_variants: tensor '%s' of type %s needs the scale '%s', which must be in both the model and '%s'",
+                    name.c_str(), ggml_type_name(cur->type), sname.c_str(), r->file.c_str()));
+            }
+        }
+
+        redirect(name, vf);
+        redirected.emplace_back(name, &vf);
+    }
+
+    for (const auto & [name, vf] : redirected) {
+        for (const char * suffix : { ".scale", ".input_scale" }) {
+            const std::string sname = scale_name(name, suffix);
+            const auto it = weights_map.find(sname);
+            if (ggml_get_tensor(vf->meta, sname.c_str()) != nullptr) {
+                redirect(sname, *vf);
+            } else if (it != weights_map.end()) {
+                // the new weight takes no scale, the one of the base file would be stale
+                n_elements -= ggml_nelements(it->second.tensor);
+                n_bytes    -= ggml_nbytes(it->second.tensor);
+                weights_map.erase(it);
+            }
+        }
+    }
+
+    for (const auto & r : rules) {
+        if (r.n_matched == 0) {
+            LLAMA_LOG_WARN("apply_tensor_variants: tensor pattern '%s' matches no tensor\n", r.pattern.c_str());
+        }
+    }
+
+    LLAMA_LOG_INFO("apply_tensor_variants: %zu of %zu tensors taken from %zu tensor variant file(s)\n",
+            redirected.size(), weights_map.size(), variants.size());
 }
 
 std::string llama_model_loader::get_arch_name() const {
@@ -1609,45 +1883,6 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     }
 }
 
-void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
-    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
-    if (use_mmap || lazy.any()) {
-        mappings.reserve(files.size());
-        mmaps_used.reserve(files.size());
-        for (uint32_t idx = 0; idx < files.size(); idx++) {
-            const auto & file = files[idx];
-
-            bool is_numa = false;
-
-            auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            if (dev) {
-                auto * reg = ggml_backend_dev_backend_reg(dev);
-                auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
-                if (is_numa_fn) {
-                    is_numa = is_numa_fn();
-                }
-            }
-
-            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
-
-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
-            mmaps_used.emplace_back(mapping->size(), 0);
-            if (mlock_mmaps) {
-                std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
-                mlock_mmap->init(mapping->addr());
-                mlock_mmaps->emplace_back(std::move(mlock_mmap));
-            }
-            mappings.emplace_back(std::move(mapping));
-        }
-    }
-
-    // compute the total size of all tensors for progress reporting
-    for (const auto & it : weights_map) {
-        size_data += ggml_nbytes(it.second.tensor);
-    }
-}
-
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
 
 // merge a list of [first, last) ranges into a sorted, non-overlapping list
@@ -1688,6 +1923,62 @@ static mapping_ranges sub_ranges(const mapping_ranges & a, const mapping_ranges 
 
     return res;
 }
+
+void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
+    // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+    if (use_mmap || lazy.any()) {
+        mappings.reserve(files.size());
+        mmaps_used.reserve(files.size());
+        for (uint32_t idx = 0; idx < files.size(); idx++) {
+            const auto & file = files[idx];
+
+            bool is_numa = false;
+
+            auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (dev) {
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                auto * is_numa_fn = (decltype(ggml_is_numa) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_is_numa");
+                if (is_numa_fn) {
+                    is_numa = is_numa_fn();
+                }
+            }
+
+            const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+
+            llama_mmap::ranges random_ranges = lazy.for_file(idx);
+
+            if (has_variants) {
+                // with tensor variants most of each file is never read, so advise only the ranges of the tensors in use
+                mapping_ranges used;
+                for (const auto & it : weights_map) {
+                    if (it.second.idx == idx) {
+                        used.push_back({ it.second.offs, it.second.offs + ggml_nbytes(it.second.tensor) });
+                    }
+                }
+                for (const auto & range : sub_ranges({ { 0, file->size() } }, merge_ranges(std::move(used)))) {
+                    random_ranges.emplace_back(range.first, range.last);
+                }
+            }
+
+            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+                    random_ranges);
+            mmaps_used.emplace_back(mapping->size(), 0);
+            if (mlock_mmaps) {
+                std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
+                mlock_mmap->init(mapping->addr());
+                mlock_mmaps->emplace_back(std::move(mlock_mmap));
+            }
+            mappings.emplace_back(std::move(mapping));
+        }
+    }
+
+    // compute the total size of all tensors for progress reporting
+    for (const auto & it : weights_map) {
+        size_data += ggml_nbytes(it.second.tensor);
+    }
+}
+
+using mapping_ranges = std::vector<llama_model_loader::mapping_range>;
 
 std::vector<llama_model_loader::mapping_range> llama_model_loader::get_mapping_ranges(uint32_t idx, ggml_context * ctx) const {
     GGML_ASSERT(idx < mappings.size());

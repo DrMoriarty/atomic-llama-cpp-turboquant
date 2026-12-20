@@ -3016,6 +3016,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ));
     add_opt(common_arg(
+        {"--tensor-variants"}, "FNAME",
+        "file with '<tensor name pattern> <gguf file>' lines, one per line; a matching tensor is loaded from that file instead of the model\n"
+        "the pattern is the full tensor name, or a regex when it contains regex syntax; the first matching line wins; relative paths are resolved against the file",
+        [](common_params & params, const std::string & value) {
+            params.tensor_variants = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}));
+    add_opt(common_arg(
         {"--override-kv"}, "KEY=TYPE:VALUE,...",
         "advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.\n"
         "types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false",

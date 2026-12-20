@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -3315,7 +3316,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     const llama_model_kv_override * kv_overrides = params->kv_overrides;
     std::vector<std::string> splits = {};
     llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
-        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
+        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr, /*tensor_variants*/ nullptr);
     ml.init_mappings(false); // no prefetching
 
     auto mparams = llama_model_default_params();
@@ -3684,6 +3685,56 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     // no output file for --dry-run
     if (!params->dry_run) { new_ofstream(0); }
 
+    // per-tensor quantization error, one JSON line per tensor
+    struct tensor_error {
+        double sum_sq_err = 0;
+        double sum_ref_sq = 0;
+        double sum_xy     = 0;
+        double sum_yy     = 0;
+        double max_err    = 0;
+    };
+
+    std::ofstream stats_out;
+    if (params->tensor_stats != nullptr) {
+        if (params->dry_run) {
+            throw std::runtime_error("tensor stats need a real quantization, not --dry-run");
+        }
+        stats_out.open(params->tensor_stats);
+        if (!stats_out) {
+            throw std::runtime_error(format("failed to open tensor stats file '%s'", params->tensor_stats));
+        }
+    }
+
+    std::vector<no_init<float>> f32_deq_buf;
+
+    const auto write_tensor_stats = [&](const ggml_tensor * tensor, const ggml_type type, const size_t nbytes, const bool quantizable, const bool quantized, const tensor_error & err) {
+        if (!stats_out.is_open()) {
+            return;
+        }
+
+        const auto json_num = [](const double v) {
+            return std::isfinite(v) ? format("%.9g", v) : std::string("null");
+        };
+
+        std::string name = ggml_get_name(tensor);
+        replace_all(name, "\\", "\\\\");
+        replace_all(name, "\"", "\\\"");
+
+        const double nmse = err.sum_ref_sq > 0 ? err.sum_sq_err/err.sum_ref_sq : (err.sum_sq_err > 0 ? INFINITY : 0.0);
+        const double cos  = err.sum_ref_sq > 0 && err.sum_yy > 0 ? err.sum_xy/std::sqrt(err.sum_ref_sq*err.sum_yy) : (err.sum_sq_err > 0 ? 0.0 : 1.0);
+
+        stats_out << "{\"name\": \"" << name << "\", \"type\": \"" << ggml_type_name(type)
+                  << "\", \"ne\": [" << tensor->ne[0] << ", " << tensor->ne[1] << ", " << tensor->ne[2] << ", " << tensor->ne[3]
+                  << "], \"n_elements\": " << ggml_nelements(tensor)
+                  << ", \"bytes\": " << nbytes
+                  << ", \"quantizable\": " << (quantizable ? "true" : "false")
+                  << ", \"quantized\": " << (quantized ? "true" : "false")
+                  << ", \"nmse\": " << json_num(nmse)
+                  << ", \"cos\": " << json_num(cos)
+                  << ", \"max_err\": " << json_num(err.max_err)
+                  << "}\n";
+    };
+
     // main loop: iterate over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
         if (params->abort_callback && params->abort_callback(params->abort_callback_data)) { throw std::runtime_error("interrupted"); }
@@ -3716,6 +3767,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         bool quantize = cur_type != new_type;
 
         size_t new_size;
+
+        tensor_error tensor_err;
 
         if (params->dry_run) {
             // the --dry-run option calculates the final quantization size without quantizing
@@ -3824,6 +3877,25 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                     const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
 
+                    if (stats_out.is_open()) {
+                        // compare in the basis of the source tensor, the dequantization undoes any rotation
+                        if (f32_deq_buf.size() < (size_t) nelements_cur) {
+                            f32_deq_buf.resize(nelements_cur);
+                        }
+                        llama_tensor_dequantize_impl(new_type, work.data(), (float *) f32_deq_buf.data(), workers, nelements_cur, nthread);
+
+                        for (int64_t k = 0; k < nelements_cur; k++) {
+                            const double a = f32_data[k];
+                            const double b = f32_deq_buf[k].value;
+                            const double d = b - a;
+                            tensor_err.sum_sq_err += d*d;
+                            tensor_err.sum_ref_sq += a*a;
+                            tensor_err.sum_xy     += a*b;
+                            tensor_err.sum_yy     += b*b;
+                            tensor_err.max_err     = std::max(tensor_err.max_err, std::fabs(d));
+                        }
+                    }
+
                     fout.write((const char *) work.data(), size_cur);
                     new_size += size_cur;
                 }
@@ -3838,6 +3910,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             // tensor data is already written, add the padding
             zeros(fout, GGML_PAD(new_size, align) - new_size);
+
+            write_tensor_stats(tensor, new_type, new_size, tm.allows_quantization, quantize, tensor_err);
 
             // unmap the tensor to free memory
             if (ml.use_mmap) { ml.unmap_weight(weight); }
@@ -3884,7 +3958,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.state_file                  =*/ nullptr,
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
+        /*.abort_callback_data         =*/ nullptr,
+        /*.tensor_stats                =*/ nullptr
     };
 
     return result;
