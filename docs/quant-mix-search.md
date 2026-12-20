@@ -19,12 +19,13 @@ python gguf-py/gguf/scripts/gguf_quant_mix.py prepare \
 ```
 
 - The base model must be unquantized (F16/BF16/F32).
-- Each type is quantized with `llama-quantize --pure`. Types that are already newer than the base model are skipped, use `--force` to redo them.
+- Each type is quantized with `llama-quantize --pure`. A type is skipped when its files are newer than the base model, its stats list every tensor and the MTP head is not quantized; otherwise it is quantized again, use `--force` to redo it anyway. Files are written under a temporary name, so a failed run leaves no half-finished variant.
+- The MTP / NextN head is not quantized. It is the last `<arch>.nextn_predict_layers` blocks of the model: its tensors keep the type of the model, recipes never name them, and they are loaded from the model file. A model whose `nextn_predict_layers` is repurposed for a router layer is treated the same way.
 - `PQ2_0`, `PQ2_0M` and `PTQ1_0` are refused: they need Hadamard-folded weights and model-level metadata, which cannot be mixed per tensor.
 - `--imatrix` is passed to every type. A matrix without `token_embd.weight` or `output.weight` works: `llama-imatrix` collects them only with `--process-output`, and without that entry the tensor is quantized with uniform weights and a warning.
 - The store takes the sum of the variant files on disk. Only the small tensors that are never quantized are duplicated.
 
-`manifest.json` holds one entry per tensor: `layer` (block number or `null`), `kind`, `ne`, `n_elements`, `quantizable`, and `variants.<type>` with `type`, `bytes`, `quantized`, `nmse`, `cos`, `max_err`.
+`manifest.json` holds `mtp_layers` and one entry per tensor: `layer` (block number or `null`), `kind`, `ne`, `n_elements`, `base_type`, `base_bytes`, `quantizable`, and `variants.<type>` with `type`, `bytes`, `quantized`, `nmse`, `cos`, `max_err`.
 
 ## Recipes
 

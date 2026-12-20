@@ -68,6 +68,54 @@ def split_tensor_name(name: str) -> tuple[int | None, str]:
     return None, name
 
 
+def mtp_layers(reader: gguf.GGUFReader) -> set[int]:
+    """Layers of the MTP / NextN head: the last <arch>.nextn_predict_layers blocks, as llama_hparams::n_layer() counts them."""
+    arch_field = reader.get_field(gguf.Keys.General.ARCHITECTURE)
+    arch = arch_field.contents() if arch_field is not None else None
+    if arch is None:
+        return set()
+
+    def value(key: str) -> int:
+        field = reader.get_field(getattr(gguf.Keys.LLM, key).format(arch=arch))
+        return int(field.contents()) if field is not None else 0
+
+    n_blocks, n_nextn = value('BLOCK_COUNT'), value('NEXTN_PREDICT_LAYERS')
+    if n_nextn <= 0 or n_nextn >= n_blocks:
+        return set()
+    return set(range(n_blocks - n_nextn, n_blocks))
+
+
+def mtp_tensors(reader: gguf.GGUFReader) -> dict[str, str]:
+    """Name -> type name of the MTP head tensors that llama-quantize could quantize."""
+    mtp = mtp_layers(reader)
+    return {t.name: t.tensor_type.name for t in reader.tensors
+            if split_tensor_name(t.name)[0] in mtp and len(t.shape) > 1}
+
+
+def variant_state(stats: Path, names: set[str], mtp: set[str]) -> str:
+    """Why an existing variant has to be quantized again, '' when it can be kept."""
+    try:
+        rows = read_stats(stats)
+    except (OSError, ValueError):
+        return 'the stats are incomplete'
+    if len(rows) != len(names) or {row['name'] for row in rows} != names:
+        return 'the stats are incomplete'
+    for row in rows:
+        if row['name'] in mtp and is_quantized_type(row['type']):
+            return 'the MTP head is quantized'
+    return ''
+
+
+def is_quantized_type(type_name: str) -> bool:
+    """True for a block-quantized type, false for the plain float types. The name is case-insensitive."""
+    name = type_name.upper()
+    if name in ('F16', 'BF16', 'F32', 'F64'):
+        return False
+    if name not in gguf.constants.GGMLQuantizationType.__members__:
+        raise ValueError(f'unknown tensor type "{type_name}"')
+    return gguf.constants.GGML_QUANT_SIZES[gguf.constants.GGMLQuantizationType[name]][0] > 1
+
+
 def parse_type_list(value: str) -> list[str]:
     types = [t.strip().lower() for t in value.split(',') if t.strip()]
     if not types:
@@ -91,9 +139,12 @@ def read_stats(path: Path) -> list[dict[str, Any]]:
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError as e:
                 raise ValueError(f'{path}:{n_line}: invalid JSON: {e}') from e
+            if not isinstance(row, dict) or 'name' not in row:
+                raise ValueError(f'{path}:{n_line}: not a tensor record')
+            rows.append(row)
     return rows
 
 
@@ -110,9 +161,14 @@ def build_manifest(base: Path, types: Sequence[str], store: Path, imatrix: Path 
             'kind': kind,
             'ne': [int(d) for d in t.shape],
             'n_elements': int(t.n_elements),
+            'base_type': t.tensor_type.name,
+            'base_bytes': int(t.n_bytes),
             'quantizable': False,
             'variants': {},
         }
+
+    # the MTP head stays as it is in the model, it is never part of a mix
+    mtp = mtp_layers(reader)
 
     for type_name in types:
         rows = read_stats(store / STATS / f'{type_name}.jsonl')
@@ -132,7 +188,9 @@ def build_manifest(base: Path, types: Sequence[str], store: Path, imatrix: Path 
                 'cos': row['cos'],
                 'max_err': row['max_err'],
             }
-            tensors[name]['quantizable'] = bool(row['quantizable'])
+            if tensors[name]['layer'] in mtp and is_quantized_type(row['type']):
+                raise ValueError(f'{type_name}: the MTP tensor "{name}" is quantized, run prepare again')
+            tensors[name]['quantizable'] = bool(row['quantizable']) and tensors[name]['layer'] not in mtp
         missing = set(tensors) - seen
         if missing:
             raise ValueError(f'{type_name}: {len(missing)} tensor(s) missing from the stats, e.g. {sorted(missing)[:3]}')
@@ -143,6 +201,7 @@ def build_manifest(base: Path, types: Sequence[str], store: Path, imatrix: Path 
         'architecture': arch,
         'types': list(types),
         'imatrix': str(imatrix.resolve()) if imatrix is not None else None,
+        'mtp_layers': sorted(mtp),
         'tensors': tensors,
     }
 
@@ -152,6 +211,8 @@ def load_manifest(store: Path) -> dict[str, Any]:
         manifest = json.load(f)
     if manifest.get('format') != 1:
         raise ValueError(f'{store / MANIFEST}: unsupported format {manifest.get("format")}')
+    if 'mtp_layers' not in manifest:
+        raise ValueError(f'{store / MANIFEST}: written by an older version, run prepare again')
     return manifest
 
 
@@ -218,7 +279,8 @@ def recipe_size(manifest: dict[str, Any], selection: dict[str, str]) -> int:
         if tensor['quantizable']:
             total += tensor['variants'][selection[name]]['bytes']
         else:
-            total += next(iter(tensor['variants'].values()))['bytes']
+            # the loader reads it from the model file, whatever the variant files hold
+            total += tensor['base_bytes']
     return total
 
 
@@ -237,7 +299,7 @@ def render_rules(manifest: dict[str, Any], selection: dict[str, str], store: Pat
         '# <tensor name> <gguf file with that tensor>',
     ]
     for name, tensor in manifest['tensors'].items():
-        # a tensor that is the same in every file has no type of its own, it stays in the model
+        # a tensor without a type of its own (norms, the MTP head, ...) stays in the model
         if not tensor['quantizable']:
             continue
         type_name = selection[name]
@@ -264,7 +326,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     types = parse_type_list(args.types)
 
     reader = gguf.GGUFReader(base, 'r')
-    quantized = sorted({t.tensor_type.name for t in reader.tensors if gguf.constants.GGML_QUANT_SIZES[t.tensor_type][0] > 1 and t.tensor_type.name not in ('F16', 'BF16', 'F32', 'F64')})
+    quantized = sorted({t.tensor_type.name for t in reader.tensors if is_quantized_type(t.tensor_type.name)})
     if quantized:
         raise ValueError(f'{base}: the base model must be unquantized, found tensors of type {quantized}')
     prism = [k for k in reader.fields if k.startswith('prism.hadamard.')]
@@ -274,24 +336,60 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     (store / VARIANTS).mkdir(parents=True, exist_ok=True)
     (store / STATS).mkdir(parents=True, exist_ok=True)
 
+    # the MTP head is not quantized: llama-quantize keeps the type of the model for its tensors
+    mtp = mtp_tensors(reader)
+    mtp_names = set(mtp)
+    pin = store / 'mtp-types.txt'
+    if mtp:
+        # llama-quantize searches the pattern anywhere in the name, so anchor it
+        pin.write_text(''.join(f'^{re.escape(name)}$={type_name.lower()}\n' for name, type_name in mtp.items()), encoding='utf-8')
+        logger.info('* MTP head: %d tensors of layer(s) %s keep the type of the model',
+                    len(mtp), ', '.join(str(il) for il in sorted(mtp_layers(reader))))
+
+    names = {t.name for t in reader.tensors}
     base_mtime = base.stat().st_mtime
     for type_name in types:
         variant = store / VARIANTS / f'{type_name}.gguf'
         stats = store / STATS / f'{type_name}.jsonl'
-        if not args.force and variant.exists() and stats.exists() and variant.stat().st_mtime >= base_mtime and stats.stat().st_mtime >= base_mtime:
+
+        reason = '--force' if args.force else ''
+        if not reason and not (variant.exists() and stats.exists()):
+            reason = 'missing'
+        if not reason and (variant.stat().st_mtime < base_mtime or stats.stat().st_mtime < base_mtime):
+            reason = 'older than the model'
+        if not reason:
+            reason = variant_state(stats, names, mtp_names)
+        if not reason:
             logger.info('* %s: up to date, skipping', type_name)
             continue
+        logger.info('* %s: %s, quantizing', type_name, reason)
 
-        cmd = [str(args.quantize), '--pure', '--tensor-stats', str(stats)]
+        # write under a temporary name, a failed run must not leave a file that looks finished
+        variant_tmp = variant.with_name(f'.{type_name}.gguf.tmp')
+        stats_tmp = stats.with_name(f'.{type_name}.jsonl.tmp')
+        for tmp in (variant_tmp, stats_tmp):
+            tmp.unlink(missing_ok=True)
+
+        cmd = [str(args.quantize), '--pure', '--tensor-stats', str(stats_tmp)]
+        if mtp:
+            cmd += ['--tensor-type-file', str(pin)]
         if args.imatrix is not None:
             cmd += ['--imatrix', str(args.imatrix)]
         # positional arguments: <input> <output> <type> [threads]
-        cmd += [str(base), str(variant), type_name.upper()]
+        cmd += [str(base), str(variant_tmp), type_name.upper()]
         if args.threads > 0:
             cmd += [str(args.threads)]
 
         logger.info('* %s: %s', type_name, ' '.join(shlex.quote(c) for c in cmd))
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+        except subprocess.CalledProcessError:
+            for tmp in (variant_tmp, stats_tmp):
+                tmp.unlink(missing_ok=True)
+            raise
+        # the variant first: a crash between the two renames leaves the old stats, which makes the next run redo the type
+        os.replace(variant_tmp, variant)
+        os.replace(stats_tmp, stats)
 
     manifest = build_manifest(base, types, store, args.imatrix)
     with open(store / MANIFEST, 'w', encoding='utf-8') as f:
@@ -301,6 +399,8 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     n_elements = sum(t['n_elements'] for t in manifest['tensors'].values())
     n_quantizable = sum(1 for t in manifest['tensors'].values() if t['quantizable'])
     print(f'{len(manifest["tensors"])} tensors, {n_quantizable} quantizable, {n_elements} parameters')
+    if manifest['mtp_layers']:
+        print(f'MTP head (layer(s) {", ".join(str(il) for il in manifest["mtp_layers"])}) is not quantized')
     for type_name in types:
         size = sizes[type_name]
         print(f'  {type_name:>8}: {size / 2**20:10.2f} MiB  {8.0 * size / n_elements:6.3f} bpw')
