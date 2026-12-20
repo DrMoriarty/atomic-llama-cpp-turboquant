@@ -808,6 +808,20 @@ static void test_signal_handlers(testing & t, const fixture & f) {
 #endif
 }
 
+static void test_partial_imatrix(testing & t, const fixture & f) {
+    // the fixture imatrix has no entry for the token embedding, and a pure low-bit type gives it that type
+    llama_model_quantize_params params = llama_model_quantize_default_params();
+    params.nthread = 4;
+    params.ftype   = LLAMA_FTYPE_MOSTLY_IQ2_XS;
+    params.pure    = true;
+
+    const quant_run run = quantize(f.fname_model, f.fname_out, f.im, params);
+
+    t.assert_equal("quantize succeeds without imatrix data for the embedding", 0u, run.rc);
+    t.assert_equal("the embedding is quantized", std::string("iq2_xs"), type_name_of(run, "token_embd.weight"));
+    t.assert_equal("only the embedding uses uniform weights", (size_t) 1, count_matches(run.log, "with uniform weights"));
+}
+
 static void test_type_flags(testing & t, const fixture & f) {
     t.assert_true("without the flags, neither tensor has its flag's type", type_name_of(f.base, "token_embd.weight") != "q8_0" && type_name_of(f.base, "output.weight") != "q6_K");
 
@@ -913,6 +927,7 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
     t.test("interrupt_first_call", [&](testing & t) { test_interrupt_first_call(t, f); });
     t.test("signal_handlers",      [&](testing & t) { test_signal_handlers(t, f); });
     t.test("type_flags",           [&](testing & t) { test_type_flags(t, f); });
+    t.test("partial_imatrix",      [&](testing & t) { test_partial_imatrix(t, f); });
 
     return t.summary();
 }

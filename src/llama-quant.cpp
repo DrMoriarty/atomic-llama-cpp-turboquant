@@ -3564,6 +3564,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     std::vector<no_init<uint8_t>> read_data;
     std::vector<no_init<uint8_t>> work;
     std::vector<no_init<float>> f32_conv_buf;
+    std::vector<float> uniform_weights;
 
     const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
 
@@ -3826,6 +3827,13 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
                     LLAMA_LOG_ERROR("============================================================\n\n");
                     throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
+                }
+
+                // only the embedding and the output reach this without data: the types that cannot run without weights get uniform ones
+                if (!imatrix && ggml_quantize_requires_imatrix(new_type)) {
+                    uniform_weights.assign((size_t) tensor->ne[0]*tensor->ne[2]*tensor->ne[3], 1.0f);
+                    imatrix = uniform_weights.data();
+                    LLAMA_LOG_WARN("%s: quantizing %s with uniform weights, the importance matrix has no data for it\n", __func__, tensor->name);
                 }
 
                 if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
