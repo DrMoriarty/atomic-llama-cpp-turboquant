@@ -2497,6 +2497,18 @@ int llama_bench(int argc, char ** argv) {
     fprintf(stderr, "warning: sanitizer enabled, performance may be affected\n");
 #endif
 
+    // backends must be loaded before parsing so that -dev/-ot can resolve them,
+    // so check for --verbose up front to keep backend init logs quiet by default
+    bool verbose = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
+            verbose = true;
+        }
+    }
+    if (!verbose) {
+        llama_log_set(llama_null_log_callback, NULL);
+    }
+
     // initialize backends
     ggml_backend_load_all();
 
@@ -2512,9 +2524,6 @@ int llama_bench(int argc, char ** argv) {
     auto * ggml_threadpool_free_fn = (decltype(ggml_threadpool_free) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_threadpool_free");
 
     // initialize llama.cpp
-    if (!params.verbose) {
-        llama_log_set(llama_null_log_callback, NULL);
-    }
     llama_backend_init();
     llama_numa_init(params.numa);
 
