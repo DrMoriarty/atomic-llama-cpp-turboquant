@@ -1,0 +1,342 @@
+import json
+import numpy as np
+import pytest
+
+from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, GGUFValueType
+from gguf.hadamard_fold import (
+    DEFAULT_BLOCK_SIZE,
+    HADAMARD_AXIS,
+    HADAMARD_TRANSFORM,
+    HadamardFoldError,
+    _fold_rows,
+    fold_gguf,
+    fold_tensor,
+    fwht,
+    hadamard_matrix,
+    is_foldable_weight_name,
+    parse_selection,
+    parse_signs_json,
+    compute_sign_vectors,
+    unfold_tensor,
+    _tensor_to_f64,
+)
+
+
+def f32_to_bf16(x: np.ndarray) -> np.ndarray:
+    u32 = x.astype(np.float32).view(np.uint32)
+    rounded = u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    bits = (rounded & np.uint32(0xFFFF0000)) >> np.uint32(16)
+    return bits.astype(np.uint16).view(np.uint8).reshape(x.shape[:-1] + (x.shape[-1] * 2,))
+
+
+def test_fwht_matches_runtime_hadamard_matrix():
+    # the runtime builds H[row, col] = +/- 1/sqrt(n) with parity(row & col)
+    n = 128
+    v = np.random.default_rng(42).standard_normal(n)
+    transformed = fwht(v.reshape(1, n).astype(np.float64))[0] / np.sqrt(n)
+    reference = hadamard_matrix(n) @ v
+    np.testing.assert_allclose(transformed, reference, rtol=0, atol=1e-12)
+
+
+def test_fwht_is_unnormalized_involution():
+    # the unnormalized butterfly squares to n * I; the normalized H (scaled by 1/sqrt(n)) is the involution
+    v = np.random.default_rng(1).standard_normal((3, 64))
+    np.testing.assert_allclose(fwht(fwht(v)), 64 * v, rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize("ggml_type", [GGMLQuantizationType.F16, GGMLQuantizationType.F32])
+def test_fold_unfold_roundtrip_exact(ggml_type):
+    # the f64 transform pair itself must be exact up to f64 epsilon
+    data = (np.random.default_rng(7).standard_normal((48, 1024)) * 0.02).astype(
+        np.float16 if ggml_type == GGMLQuantizationType.F16 else np.float32)
+    rows = data.astype(np.float64)
+    folded = _fold_rows(rows, DEFAULT_BLOCK_SIZE, None, inverse=False)
+    restored = _fold_rows(folded, DEFAULT_BLOCK_SIZE, None, inverse=True)
+    np.testing.assert_allclose(restored, rows, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("ggml_type", [GGMLQuantizationType.F16, GGMLQuantizationType.F32])
+def test_fold_unfold_storage_roundtrip_f16_precision(ggml_type):
+    # storing the folded values in the source dtype rounds them; the unfold must still
+    # restore the matrix to (a few ulps of) the source precision
+    data = (np.random.default_rng(7).standard_normal((48, 1024)) * 0.02).astype(
+        np.float16 if ggml_type == GGMLQuantizationType.F16 else np.float32)
+    folded = fold_tensor(data, ggml_type, DEFAULT_BLOCK_SIZE)
+    restored = unfold_tensor(folded, ggml_type, DEFAULT_BLOCK_SIZE)
+    if ggml_type == GGMLQuantizationType.F16:
+        np.testing.assert_allclose(restored, data, rtol=1e-3, atol=1.5e-4)
+    else:
+        np.testing.assert_allclose(restored, data, rtol=1e-6, atol=1e-8)
+
+
+def test_fold_unfold_roundtrip_bf16_exact():
+    f32 = (np.random.default_rng(9).standard_normal((16, 512)) * 0.05)
+    data = f32_to_bf16(f32)
+    folded = fold_tensor(data, GGMLQuantizationType.BF16, 512)
+    assert folded.dtype == np.uint8 and folded.shape == data.shape
+    restored = unfold_tensor(folded, GGMLQuantizationType.BF16, 512)
+    src = _tensor_to_f64(data, GGMLQuantizationType.BF16)
+    dst = _tensor_to_f64(restored, GGMLQuantizationType.BF16)
+    np.testing.assert_allclose(dst, src, rtol=1e-2, atol=1e-3)
+
+
+def test_fold_unfold_roundtrip_with_signs():
+    signs = compute_sign_vectors([1024], seed=3)[1024]
+    data = (np.random.default_rng(5).standard_normal((8, 1024)) * 0.1).astype(np.float32)
+    folded = fold_tensor(data, GGMLQuantizationType.F32, 512, signs=signs)
+    restored = unfold_tensor(folded, GGMLQuantizationType.F32, 512, signs=signs)
+    np.testing.assert_allclose(restored, data, rtol=1e-6, atol=1e-8)
+
+
+def test_fold_matches_weight_times_hadamard():
+    # W_f = W * D * H along the input axis: every row is FWHT(signs * row) / sqrt(n)
+    block = 256
+    data = np.random.default_rng(11).standard_normal((6, 512)).astype(np.float32)
+    signs = compute_sign_vectors([512], seed=4)[512]
+    folded = fold_tensor(data, GGMLQuantizationType.F32, block, signs=signs)
+    h = hadamard_matrix(block)
+    for r in range(data.shape[0]):
+        for start in range(0, 512, block):
+            row = data[r, start:start + block] * signs[start:start + block]
+            np.testing.assert_allclose(folded[r, start:start + block], row @ h, rtol=1e-6, atol=1e-9)
+
+
+def test_block_size_must_divide_input_dimension():
+    data = np.zeros((4, 300), dtype=np.float32)
+    with pytest.raises(HadamardFoldError, match="does not divide input dimension 300"):
+        fold_tensor(data, GGMLQuantizationType.F32, 512)
+    with pytest.raises(HadamardFoldError, match="power of two"):
+        fold_tensor(np.zeros((4, 300), dtype=np.float32), GGMLQuantizationType.F32, 300)
+
+
+def test_fold_tensor_rejects_bad_signs():
+    data = np.zeros((2, 512), dtype=np.float32)
+    with pytest.raises(HadamardFoldError, match="does not match input dimension"):
+        fold_tensor(data, GGMLQuantizationType.F32, 512, signs=np.ones(256))
+    with pytest.raises(HadamardFoldError, match="must be \\+/-1"):
+        fold_tensor(data, GGMLQuantizationType.F32, 512, signs=np.full(512, 2))
+
+
+def test_compute_sign_vectors_deterministic_and_valid():
+    a = compute_sign_vectors([512, 1024], seed=17)
+    b = compute_sign_vectors([1024, 512], seed=17)
+    assert sorted(a) == [512, 1024]
+    for width in a:
+        assert a[width].shape == (width,)
+        assert set(np.unique(a[width])).issubset({-1, 1})
+        np.testing.assert_array_equal(a[width], b[width])
+
+
+def test_parse_signs_json_validation(tmp_path):
+    path = tmp_path / "signs.json"
+    path.write_text('{"512": [1, -1]}')
+    with pytest.raises(HadamardFoldError, match="wrong length"):
+        parse_signs_json(path, 512)
+    path.write_text('{"300": %s}' % json.dumps([1, -1] * 150))
+    with pytest.raises(HadamardFoldError, match="multiple of block size"):
+        parse_signs_json(path, 512)
+    path.write_text('{"512": %s}' % json.dumps([0, -1] + [1] * 510))
+    with pytest.raises(HadamardFoldError, match="must be \\+/-1"):
+        parse_signs_json(path, 512)
+    path.write_text('{"512": %s}' % json.dumps([1, -1] * 256))
+    table = parse_signs_json(path, 512)
+    assert sorted(table) == [512]
+
+
+def test_parse_selection_entry_format():
+    parsed = parse_selection(["blk\\.\\d+\\.ffn_down\\.weight", "output.weight=ptq1_0"], "test")
+    assert [p for p, _ in parsed] == ["blk\\.\\d+\\.ffn_down\\.weight", "output.weight"]
+    assert parsed[0][1].search("blk.3.ffn_down.weight")
+    assert not parsed[0][1].search("blk.3.ffn_up.weight")
+    assert parsed[1][1].search("output.weight")
+    with pytest.raises(HadamardFoldError, match="invalid tensor pattern"):
+        parse_selection(["([bad"], "test")
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("output.weight", True),
+    ("blk.0.attn_q.weight", True),
+    ("blk.12.ffn_gate_up_exps.weight", True),
+    ("blk.3.ssm_out.weight", True),
+    ("blk.3.shortconv.in_proj.weight", True),
+    ("blk.0.attn_q.bias", False),
+    ("token_embd.weight", False),
+    ("blk.0.attention.wq.weight", False),
+    ("blk.x.attn_q.weight", False),
+    ("blk.0.attn_q_norm.weight", False),
+    ("fc.weight", False),
+])
+def test_is_foldable_weight_name(name, expected):
+    assert is_foldable_weight_name(name, "llama") is expected
+    assert is_foldable_weight_name(name, "dflash") is (expected or name == "fc.weight")
+
+
+def make_test_gguf(path, arch="llama"):
+    writer = GGUFWriter(path, arch)
+    writer.add_uint32("llama.context_length", 512)
+    writer.add_string("general.name", "hadamard-fold-test")
+    rng = np.random.default_rng(23)
+    tensors = {
+        "token_embd.weight": (rng.standard_normal((64, 512)) * 0.05).astype(np.float16),
+        "blk.0.attn_q.weight": (rng.standard_normal((256, 512)) * 0.05).astype(np.float16),
+        "blk.0.attn_q.bias": (rng.standard_normal(256) * 0.01).astype(np.float16),
+        "blk.0.attn_q_norm.weight": (rng.standard_normal(256) * 0.01).astype(np.float16),
+        "blk.0.ffn_down.weight": (rng.standard_normal((512, 256)) * 0.05).astype(np.float16),
+        "output.weight": (rng.standard_normal((64, 256)) * 0.05).astype(np.float16),
+    }
+    for name, data in tensors.items():
+        writer.add_tensor(name, data)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return tensors
+
+
+def test_fold_gguf_metadata_and_values(tmp_path):
+    src = tmp_path / "src.gguf"
+    src_tensors = make_test_gguf(src)
+    out = tmp_path / "folded.gguf"
+
+    result = fold_gguf(src, out, ["blk\\.0\\.(attn_q|ffn_down)\\.weight", "output.weight"],
+                       block_size=256)
+    assert result.version == 1 and not result.tied_output
+    assert result.weight_names == ["blk.0.attn_q.weight", "blk.0.ffn_down.weight", "output.weight"]
+    assert result.inverse_weight_names == [] and result.sign_mode == "identity"
+
+    reader = GGUFReader(out)
+    fields = {k: f for k, f in reader.fields.items() if k.startswith("prism.hadamard.")}
+
+    def kv(key):
+        return fields[key].contents()
+
+    assert fields["prism.hadamard.version"].types == [GGUFValueType.UINT32]
+    assert kv("prism.hadamard.version") == 1
+    assert kv("prism.hadamard.tied_output") is False
+    assert kv("prism.hadamard.block_size") == 256
+    assert kv("prism.hadamard.transform") == HADAMARD_TRANSFORM
+    assert kv("prism.hadamard.axis") == HADAMARD_AXIS
+    assert kv("prism.hadamard.sign_mode") == "identity"
+    assert kv("prism.hadamard.weight_names") == [
+        "blk.0.attn_q.weight", "blk.0.ffn_down.weight", "output.weight"]
+    assert "prism.hadamard.sign_widths" not in fields
+    assert "prism.hadamard.sign_values" not in fields
+    assert "prism.hadamard.inverse_weight_names" not in fields
+    assert kv("prism.hadamard.gdn_v_grouped") is False
+
+    # folded tensors match a direct fold of the source data, the rest are byte-identical
+    tensors = {t.name: t for t in reader.tensors}
+    for name in result.weight_names:
+        expected = fold_tensor(src_tensors[name], GGMLQuantizationType.F16, 256)
+        np.testing.assert_array_equal(tensors[name].data, expected)
+    np.testing.assert_array_equal(tensors["blk.0.attn_q.bias"].data, src_tensors["blk.0.attn_q.bias"])
+    np.testing.assert_array_equal(tensors["token_embd.weight"].data, src_tensors["token_embd.weight"])
+
+    # the fold of a stored GGUF also unfolds to source precision
+    for name in result.weight_names:
+        restored = unfold_tensor(tensors[name].data, GGMLQuantizationType.F16, 256)
+        np.testing.assert_allclose(restored, src_tensors[name], rtol=1e-3, atol=1.5e-4)
+
+    # refolding a folded model must be refused
+    with pytest.raises(HadamardFoldError, match="already has"):
+        fold_gguf(out, tmp_path / "twice.gguf", ["blk\\.0\\."], block_size=256)
+
+
+def test_fold_gguf_explicit_signs_and_embedding(tmp_path):
+    src = tmp_path / "src.gguf"
+    src_tensors = make_test_gguf(src)
+    out = tmp_path / "folded.gguf"
+
+    result = fold_gguf(
+        src, out, ["blk\\.0\\.(attn_q|ffn_down)\\.weight", "token_embd.weight"],
+        block_size=256, sign_mode="explicit", seed=5, fold_embedding=True)
+    # output.weight is present, so the latent embedding keeps version 1 and no tied output
+    assert result.version == 1 and not result.tied_output
+    assert result.weight_names == ["blk.0.attn_q.weight", "blk.0.ffn_down.weight"]
+    assert result.inverse_weight_names == ["token_embd.weight"]
+    assert sorted(result.sign_widths) == [256, 512]
+
+    reader = GGUFReader(out)
+    fields = {k: f for k, f in reader.fields.items() if k.startswith("prism.hadamard.")}
+    widths = fields["prism.hadamard.sign_widths"].contents()
+    values = fields["prism.hadamard.sign_values"].contents()
+    # runtime contract: widths are multiples of block_size, values are +/-1 concatenated without gaps
+    assert widths == [256, 512]
+    assert len(values) == sum(widths)
+    assert all(v in (1, -1) for v in values)
+    expected = compute_sign_vectors([256, 512], seed=5)
+    assert values == [int(v) for w in widths for v in expected[w]]
+
+    tensors = {t.name: t for t in reader.tensors}
+    expected_embd = fold_tensor(
+        src_tensors["token_embd.weight"], GGMLQuantizationType.F16, 256, signs=expected[512])
+    np.testing.assert_array_equal(tensors["token_embd.weight"].data, expected_embd)
+    expected_q = fold_tensor(
+        src_tensors["blk.0.attn_q.weight"], GGMLQuantizationType.F16, 256, signs=expected[512])
+    np.testing.assert_array_equal(tensors["blk.0.attn_q.weight"].data, expected_q)
+
+
+def test_fold_gguf_tied_output(tmp_path):
+    src = tmp_path / "src.gguf"
+    writer = GGUFWriter(src, "llama")
+    embd = (np.random.default_rng(31).standard_normal((64, 256)) * 0.05).astype(np.float16)
+    writer.add_tensor("token_embd.weight", embd)
+    writer.add_tensor("blk.0.attn_q.weight", (np.random.default_rng(32).standard_normal((256, 256)) * 0.05).astype(np.float16))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    out = tmp_path / "folded.gguf"
+    result = fold_gguf(src, out, ["token_embd.weight", "blk\\.0\\.attn_q\\.weight"],
+                       block_size=256, fold_embedding=True)
+    assert result.version == 2 and result.tied_output
+    assert result.weight_names == ["blk.0.attn_q.weight"]
+    assert result.inverse_weight_names == ["token_embd.weight"]
+
+    reader = GGUFReader(out)
+    fields = {k: f for k, f in reader.fields.items() if k.startswith("prism.hadamard.")}
+    assert fields["prism.hadamard.version"].contents() == 2
+    assert fields["prism.hadamard.tied_output"].contents() is True
+    assert fields["prism.hadamard.weight_names"].contents() == ["blk.0.attn_q.weight"]
+    assert fields["prism.hadamard.inverse_weight_names"].contents() == ["token_embd.weight"]
+
+
+def test_fold_gguf_error_paths(tmp_path):
+    src = tmp_path / "src.gguf"
+    make_test_gguf(src)
+    out = tmp_path / "folded.gguf"
+
+    # non-foldable matches (norms, biases) are skipped; a pattern matching only those errors out
+    with pytest.raises(HadamardFoldError, match="no tensor matched"):
+        fold_gguf(src, out, ["blk\\.0\\.(attn_q_norm|attn_q)\\.bias"], block_size=256)
+    # token_embd needs fold_embedding
+    with pytest.raises(HadamardFoldError, match="fold_embedding"):
+        fold_gguf(src, out, ["token_embd.weight"], block_size=256)
+    # block size must divide every selected input dimension
+    with pytest.raises(HadamardFoldError, match="does not divide input dimension 256"):
+        fold_gguf(src, out, ["token_embd.weight", "output.weight"], block_size=512, fold_embedding=True)
+    # unsupported architecture
+    src_qwen = tmp_path / "qwen.gguf"
+    writer = GGUFWriter(src_qwen, "gpt2")
+    writer.add_tensor("blk.0.attn_q.weight", np.zeros((4, 512), dtype=np.float16))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with pytest.raises(HadamardFoldError, match="not verified"):
+        fold_gguf(src_qwen, out, ["blk\\.0\\."], block_size=256)
+    # empty selection
+    with pytest.raises(HadamardFoldError, match="no tensor matched"):
+        fold_gguf(src, out, ["nothing\\.matches"], block_size=256)
+
+
+def test_fold_gguf_explicit_signs_missing_width(tmp_path):
+    src = tmp_path / "src.gguf"
+    make_test_gguf(src)
+    out = tmp_path / "folded.gguf"
+    signs = tmp_path / "signs.json"
+    signs.write_text('{"512": %s}' % json.dumps([1, -1] * 256))
+    with pytest.raises(HadamardFoldError, match="has no vector for input width"):
+        fold_gguf(src, out, ["blk\\.0\\.(attn_q|ffn_down)\\.weight"], block_size=256,
+                  sign_mode="explicit", signs_json=signs)
