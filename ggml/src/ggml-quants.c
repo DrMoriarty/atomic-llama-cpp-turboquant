@@ -2412,9 +2412,49 @@ size_t quantize_pq2_0m(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
 // last few bytes cover 32-value chunks, and four trits per byte in qh. See dequantize_row_ptq1_0.
 static const size_t ptq1_0_stages[3] = {32, 16, 8};
 
+// L holds 128 trits in element order (-1, 0, 1); d is the block scale.
+static void ptq1_0_encode(block_ptq1_0 * GGML_RESTRICT y, const int8_t * GGML_RESTRICT L, float d) {
+    y->d = GGML_FP32_TO_FP16(d);
+
+    size_t off = 0;
+    size_t j = 0;
+    for (size_t s = 0; s < 3; ++s) {
+        const size_t c = ptq1_0_stages[s];
+        for (; j + c <= sizeof(y->qs); j += c) {
+            for (size_t m = 0; m < c; ++m) {
+                uint8_t q = 0;
+                for (size_t n = 0; n < 5; ++n) {
+                    int xi = L[off + m + n*c] + 1; // -1, 0, 1 -> 0, 1, 2
+                    q *= 3;
+                    q += xi;
+                }
+                // ceiling division (243 == pow(3, 5))
+                q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+                y->qs[j + m] = q;
+            }
+            off += 5*c;
+        }
+    }
+    // 4 elements per byte
+    for (size_t h = 0; h < sizeof(y->qh); ++h) {
+        uint8_t q = 0;
+        for (size_t m = 0; m < 4; ++m) {
+            int xi = L[off + h + m*sizeof(y->qh)] + 1;
+            q *= 3;
+            q += xi;
+        }
+        // shift the first value to the most significant trit
+        q *= 3;
+        q = ((uint16_t)q * 256 + (243 - 1)) / 243;
+        y->qh[h] = q;
+    }
+}
+
 void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_PTQ1_0 == 0);
     const int64_t nb = k / QK_PTQ1_0;
+
+    int8_t L[QK_PTQ1_0];
 
     for (int64_t i = 0; i < nb; i++) {
         float amax = 0.0f;
@@ -2425,40 +2465,132 @@ void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_
         const float d  = amax;
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        for (int j = 0; j < QK_PTQ1_0; j++) {
+            L[j] = (int8_t)lroundf(x[j] * id);
+        }
+        ptq1_0_encode(&y[i], L, d);
+        x += QK_PTQ1_0;
+    }
+}
 
-        size_t j = 0;
-        for (size_t s = 0; s < 3; ++s) {
-            const size_t c = ptq1_0_stages[s];
-            for (; j + c <= sizeof(y->qs); j += c) {
-                for (size_t m = 0; m < c; ++m) {
-                    uint8_t q = 0;
-                    for (size_t n = 0; n < 5; ++n) {
-                        int xi = lroundf(x[m + n*c] * id) + 1; // -1, 0, 1 -> 0, 1, 2
-                        q *= 3;
-                        q += xi;
-                    }
-                    // ceiling division (243 == pow(3, 5))
-                    q = ((uint16_t)q * 256 + (243 - 1)) / 243;
-                    y[i].qs[j + m] = q;
+// Force-density / salient-clip defaults of the reference ternarization (Prism/Kenzan):
+// keep ~69.1% of trits active, winsorize the top 15% of |x| for the absmean scale,
+// shift that scale by eta before scoring it against the closed-form optimum.
+#define PTQ1_0_DENSITY      0.691f
+#define PTQ1_0_SALIENT_KAPPA 0.15f
+#define PTQ1_0_ETA          -0.025f
+#define PTQ1_0_DENSITY_WIN  16
+
+static int ptq1_0_sort_helper(const void * left, const void * right) {
+    const float * l = left;
+    const float * r = right;
+    return *l < *r ? 1 : *l > *r ? -1 : 0; // descending |x|
+}
+
+// Weighted-MSE ternarization: the block scale and the active-trit threshold are
+// picked per block by scanning cuts around the force-density target. For a cut k
+// (top-k elements by |x| active, q = sign(x)*d), the weighted SSD is
+// T - 2*d*S + d^2*W, which is exact for both grid scales: the winsorized absmean
+// scale (salient clipping keeps an outlier from inflating it) and the closed-form
+// optimum S/W. Without an imatrix the weights default to 1, so the scale falls
+// back to the (clipped) absmean instead of amax.
+static void quantize_row_ptq1_0_impl(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k, const float * GGML_RESTRICT quant_weights) {
+    assert(k % QK_PTQ1_0 == 0);
+    const int64_t nb = k / QK_PTQ1_0;
+
+    int8_t L[QK_PTQ1_0];
+    float weight[QK_PTQ1_0];
+    float pairs[2*QK_PTQ1_0];
+    float S[QK_PTQ1_0 + 1];
+    float W[QK_PTQ1_0 + 1];
+    float E[QK_PTQ1_0 + 1];
+    int * idx = (int *)(pairs + 1);
+
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_PTQ1_0;
+
+        float axmax = 0.0f;
+        for (int j = 0; j < QK_PTQ1_0; j++) {
+            axmax = MAX(axmax, fabsf(xb[j]));
+        }
+        if (axmax < GROUP_MAX_EPS) { // all zero
+            memset(L, 0, sizeof(L));
+            ptq1_0_encode(&y[i], L, 0.0f);
+            continue;
+        }
+
+        if (quant_weights) {
+            const float * qw = quant_weights + QK_PTQ1_0*i;
+            float wsum = 0;
+            for (int j = 0; j < QK_PTQ1_0; ++j) {
+                weight[j] = qw[j];
+                wsum += qw[j];
+            }
+            if (!(wsum > 0)) { // degenerate imatrix, score unweighted instead
+                for (int j = 0; j < QK_PTQ1_0; ++j) {
+                    weight[j] = 1.0f;
                 }
-                x += 5*c;
+            }
+        } else {
+            for (int j = 0; j < QK_PTQ1_0; ++j) {
+                weight[j] = 1.0f;
             }
         }
-        // 4 elements per byte
-        for (size_t h = 0; h < sizeof(y->qh); ++h) {
-            uint8_t q = 0;
-            for (size_t m = 0; m < 4; ++m) {
-                int xi = lroundf(x[h + m*sizeof(y->qh)] * id) + 1;
-                q *= 3;
-                q += xi;
-            }
-            // shift the first value to the most significant trit
-            q *= 3;
-            q = ((uint16_t)q * 256 + (243 - 1)) / 243;
-            y[i].qh[h] = q;
+
+        for (int j = 0; j < QK_PTQ1_0; ++j) {
+            pairs[2*j] = fabsf(xb[j]);
+            idx[2*j] = j;
         }
-        x += 4*sizeof(y->qh);
+        qsort(pairs, QK_PTQ1_0, 2*sizeof(float), ptq1_0_sort_helper);
+
+        // salient clipping: cap the top kappa fraction of |x| for the absmean scale
+        const int nclip = MAX(1, (int)lroundf(PTQ1_0_SALIENT_KAPPA * QK_PTQ1_0));
+        const float ax_cap = pairs[2*nclip];
+        float sum_ax = 0;
+        for (int j = 0; j < QK_PTQ1_0; ++j) {
+            sum_ax += MIN(pairs[2*j], ax_cap);
+        }
+        const float d_fix = (1.0f + PTQ1_0_ETA) * (sum_ax / QK_PTQ1_0);
+
+        S[0] = W[0] = E[0] = 0;
+        for (int j = 0; j < QK_PTQ1_0; ++j) {
+            const int o = idx[2*j];
+            const float w = weight[o];
+            S[j+1] = S[j] + w*pairs[2*j];
+            W[j+1] = W[j] + w;
+            E[j+1] = E[j] + w*xb[o]*xb[o];
+        }
+        const float T = E[QK_PTQ1_0];
+        if (!(T > 0)) {
+            memset(L, 0, sizeof(L));
+            ptq1_0_encode(&y[i], L, 0.0f);
+            continue;
+        }
+
+        const int k0  = (int)lroundf(PTQ1_0_DENSITY * QK_PTQ1_0);
+        const int klo = MAX(1, k0 - PTQ1_0_DENSITY_WIN);
+        const int khi = MIN((int)QK_PTQ1_0, k0 + PTQ1_0_DENSITY_WIN);
+
+        int best_k = klo;
+        float best_d = d_fix;
+        float best_ssd = FLT_MAX;
+        for (int kk = klo; kk <= khi; ++kk) {
+            for (int cand = 0; cand < 2; ++cand) {
+                const float d = cand == 0 ? d_fix : (W[kk] > 0 ? S[kk]/W[kk] : 0.0f);
+                const float ssd = T - 2*d*S[kk] + d*d*W[kk];
+                if (ssd < best_ssd) {
+                    best_ssd = ssd;
+                    best_k = kk;
+                    best_d = d;
+                }
+            }
+        }
+
+        memset(L, 0, sizeof(L));
+        for (int j = 0; j < best_k; ++j) {
+            L[idx[2*j]] = xb[idx[2*j]] < 0 ? -1 : 1;
+        }
+        ptq1_0_encode(&y[i], L, best_d);
     }
 }
 
@@ -2495,11 +2627,10 @@ void dequantize_row_ptq1_0(const block_ptq1_0 * GGML_RESTRICT x, float * GGML_RE
 }
 
 size_t quantize_ptq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void)quant_weights; // ternary codes come from the weights themselves; an imatrix has no role
     const size_t row_size = ggml_row_size(GGML_TYPE_PTQ1_0, n_per_row);
     char * qrow = (char *)dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_ptq1_0_ref(src, (block_ptq1_0 *)qrow, n_per_row);
+        quantize_row_ptq1_0_impl(src, (block_ptq1_0 *)qrow, n_per_row, quant_weights);
         src  += n_per_row;
         qrow += row_size;
     }

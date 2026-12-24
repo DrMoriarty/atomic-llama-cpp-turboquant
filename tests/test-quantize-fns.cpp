@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <math.h>
+#include <random>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -504,6 +505,58 @@ static int test_vec_dot_ternary(bool verbose) {
     return num_failed;
 }
 
+// PTQ1_0 imatrix ternarization: on Gaussian data with per-element importances the
+// weighted-MSE scale/threshold search must land near the reference NMSE (~0.19),
+// far below the amax round-trip reference (~0.59) and the 0.25 gate.
+static int test_ptq1_0_imatrix_ternarization(bool verbose) {
+    const int64_t nblocks = 512;
+    const int64_t n = nblocks*QK_PTQ1_0;
+
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::uniform_real_distribution<float> unif(-2.0f, 2.0f);
+
+    std::vector<float> x(n), imatrix(n), out(n);
+    for (int64_t i = 0; i < n; ++i) {
+        x[i] = gauss(rng);
+        imatrix[i] = std::exp(unif(rng)); // positive per-element importances
+    }
+
+    std::vector<uint8_t> q(ggml_row_size(GGML_TYPE_PTQ1_0, n));
+    ggml_quantize_chunk(GGML_TYPE_PTQ1_0, x.data(), q.data(), 0, 1, n, imatrix.data());
+    ggml_get_type_traits(GGML_TYPE_PTQ1_0)->to_float(q.data(), out.data(), n);
+
+    double sum_we = 0, sum_wx2 = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double w = imatrix[i];
+        const double e = x[i] - out[i];
+        sum_we  += w*e*e;
+        sum_wx2 += w*x[i]*x[i];
+    }
+    const float nmse_imatrix = sum_we/sum_wx2;
+
+    std::vector<uint8_t> qref(n * sizeof(block_ptq1_0));
+    quantize_row_ptq1_0_ref(x.data(), (block_ptq1_0 *)qref.data(), n);
+    ggml_get_type_traits(GGML_TYPE_PTQ1_0)->to_float(qref.data(), out.data(), n);
+
+    double sum_e = 0, sum_x2 = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        const double e = x[i] - out[i];
+        sum_e  += e*e;
+        sum_x2 += x[i]*x[i];
+    }
+    const float nmse_amax = sum_e/sum_x2;
+
+    int num_failed = 0;
+    bool failed = !(nmse_imatrix <= 0.25f && nmse_imatrix < 0.5f*nmse_amax);
+    num_failed += failed;
+    if (failed || verbose) {
+        printf("PTQ1_0 imatrix ternarization:      %s (nmse=%f, amax ref nmse=%f)\n",
+               RESULT_STR[failed], nmse_imatrix, nmse_amax);
+    }
+    return num_failed;
+}
+
 int main(int argc, char * argv[]) {
     bool verbose = false;
 
@@ -528,6 +581,7 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q(verbose);
     num_failed += test_vec_dot_ternary(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
+    num_failed += test_ptq1_0_imatrix_ternarization(verbose);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);
