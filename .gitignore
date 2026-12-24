@@ -166,3 +166,6 @@ AGENTS.local.md
 .drcode/stats.json
 .drcode/pending_notifications.json
 .drcode/goals/*.state.json
+.drcode/tui.json
+.drcode/mcp-servers/
+.drcode/architecture/*.state.json
