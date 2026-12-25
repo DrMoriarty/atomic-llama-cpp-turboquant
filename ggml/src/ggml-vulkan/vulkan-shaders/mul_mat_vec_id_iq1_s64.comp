@@ -1,9 +1,8 @@
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
-// grid is read from iq1s_grid_gpu_const directly, the u16 LDS copy is not needed
+// grid is read from the iq_grid buffer directly, the u16 LDS copy is not needed
 #define IQ1_NO_GRID_U16_LDS
-#define NEEDS_IQ1S_GRID_GPU
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -18,7 +17,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 // owns a run of 32 consecutive values (one full 32-value group):
 // - B is read with coalesced dwordx4 loads,
 // - qs and qh come from aligned u16 windows per thread,
-// - the grid is read from iq1s_grid_gpu_const directly (nibble = grid code
+// - the grid is read from the iq_grid buffer directly (nibble = grid code
 //   + 1, so a value contributes bv * n + bv * (delta - 1) and no signed
 //   shifts are needed; no LDS table copy).
 // One wave64 subgroup per workgroup.
@@ -80,10 +79,10 @@ void compute_outputs(const uint32_t first_row) {
 
             const uint32_t W0 = uint32_t(data_a_packed16[ib].qs[2 * t]);
             const uint32_t W1 = uint32_t(data_a_packed16[ib].qs[2 * t + 1]);
-            const uint e0 = iq1s_grid_gpu_const[(W0 & 0xFFu) | (((qh >> 0u) & 7u) << 8)];
-            const uint e1 = iq1s_grid_gpu_const[((W0 >> 8) & 0xFFu) | (((qh >> 3u) & 7u) << 8)];
-            const uint e2 = iq1s_grid_gpu_const[(W1 & 0xFFu) | (((qh >> 6u) & 7u) << 8)];
-            const uint e3 = iq1s_grid_gpu_const[((W1 >> 8) & 0xFFu) | (((qh >> 9u) & 7u) << 8)];
+            const uint e0 = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + ((W0 & 0xFFu) | (((qh >> 0u) & 7u) << 8))];
+            const uint e1 = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + (((W0 >> 8) & 0xFFu) | (((qh >> 3u) & 7u) << 8))];
+            const uint e2 = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + ((W1 & 0xFFu) | (((qh >> 6u) & 7u) << 8))];
+            const uint e3 = iq_grid[IQ1S_GRID_GPU_OFFSET / 4 + (((W1 >> 8) & 0xFFu) | (((qh >> 9u) & 7u) << 8))];
 
             // group j values j*8..j*8+7 come from e_j; the nibble is the
             // grid code biased by +1 (codes are in {-1, 0, 1})
