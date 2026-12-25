@@ -28,9 +28,9 @@ on:
       gpu_query:
         description: 'vast.ai offer filter'
         default: 'gpu_name=RTX_5090 num_gpus=1'
-  schedule:
-    # nightly against dev-latest; ~$1/night at current spot prices
-    - cron: '0 3 * * *'
+  # schedule:
+  #   # nightly against dev-latest; ~$1/night at current spot prices
+  #   - cron: '0 3 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.inputs.release_tag || 'dev-latest' }}
