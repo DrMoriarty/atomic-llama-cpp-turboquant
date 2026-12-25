@@ -263,6 +263,9 @@ if (CUDAToolkit_FOUND)
         # CCCL 3.2 onwards will require a cpp-standard-compliant preprocessor for MSVC
         # https://github.com/NVIDIA/cccl/pull/6827
         list(APPEND CUDA_CXX_FLAGS /Zc:preprocessor)
+        # Windows SDK expands INFINITY to (float)(1e+300), which overflows float and
+        # spams nvcc warning #221-D in every TU; the value folds to +INF as intended
+        list(APPEND CUDA_FLAGS -diag-suppress=221)
     endif()
 
     list(JOIN   CUDA_CXX_FLAGS " " CUDA_CXX_FLAGS_JOINED)  # pass host compiler flags as a single argument

@@ -698,8 +698,8 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF ^
             ${{ matrix.cmake_flags }} %CUDA_EXTRA%
           set NINJA_JOBS=%NUMBER_OF_PROCESSORS%
-          cmake --build build --config Release -j %NINJA_JOBS% -t ggml
-          cmake --build build --config Release -j %NINJA_JOBS%
+          cmake --build build --config Release -j %NINJA_JOBS% -t ggml || exit /b 1
+          cmake --build build --config Release -j %NINJA_JOBS% || exit /b 1
 
       - name: Verify build
         shell: pwsh
