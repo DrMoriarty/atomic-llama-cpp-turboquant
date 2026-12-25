@@ -501,7 +501,10 @@ add_executable(test-flash-attn-generic-hash test-flash-attn-generic-hash.cpp)
 target_link_libraries(test-flash-attn-generic-hash PRIVATE ggml)
 add_test(NAME test-flash-attn-generic-hash COMMAND test-flash-attn-generic-hash)
 
-llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# uses ggml_get_type_traits_cpu, which is only linked when ggml-cpu is part of ggml
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
