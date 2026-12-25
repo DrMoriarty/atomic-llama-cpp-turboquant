@@ -491,7 +491,8 @@ static int run_tests(testing & t, const std::filesystem::path & dir) {
         write_rules(rules, {});
         t.assert_true("no rules: the load fails", load_model(f.base, rules.c_str()) == nullptr);
 
-        t.assert_true("no rules file: the load fails", load_model(f.base, (dir / "does-not-exist.txt").c_str()) == nullptr);
+        const std::string no_rules_file = (dir / "does-not-exist.txt").string();
+        t.assert_true("no rules file: the load fails", load_model(f.base, no_rules_file.c_str()) == nullptr);
     });
 
     return t.summary();
