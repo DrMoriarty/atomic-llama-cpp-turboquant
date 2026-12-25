@@ -723,7 +723,12 @@ jobs:
       # runtime the app runs (llama-server.exe and its DLLs): every file is a
       # Key Vault signing call and a timestamp request, and the other tools
       # were about 30 of ~47 per archive.
+      - name: Check code signing config
+        if: ${{ !(vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_KEY_VAULT != '' && vars.AZURE_CODESIGN_CERT != '') }}
+        run: echo "::warning::AZURE_* variables not set, skipping Windows code signing - archive will be unsigned"
+
       - name: Sign Windows binaries
+        if: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_KEY_VAULT != '' && vars.AZURE_CODESIGN_CERT != '' }}
         uses: ./.github/actions/windows-code-sign
         with:
           path: build\bin\Release
@@ -937,7 +942,12 @@ jobs:
       # Same rule as the CUDA archives: everything in the payload carries a
       # signature. The action skips files that already have a valid one, so
       # AMD-signed DLLs keep AMD's signature and unsigned ones get ours.
+      - name: Check code signing config
+        if: ${{ !(vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_KEY_VAULT != '' && vars.AZURE_CODESIGN_CERT != '') }}
+        run: echo "::warning::AZURE_* variables not set, skipping Windows code signing - archive will be unsigned"
+
       - name: Sign HIP backend
+        if: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_TENANT_ID != '' && vars.AZURE_KEY_VAULT != '' && vars.AZURE_CODESIGN_CERT != '' }}
         uses: ./.github/actions/windows-code-sign
         with:
           path: hip-out
