@@ -63,7 +63,7 @@ jobs:
           "short_sha=$SHORT_SHA" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
+        uses: ggml-org/ccache-action@v1.2.28
         with:
           key: turboquant-windows-x64-${{ matrix.variant }}
           evict-old-files: 1d
