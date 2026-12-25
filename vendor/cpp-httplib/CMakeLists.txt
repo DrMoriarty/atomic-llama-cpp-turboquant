@@ -42,7 +42,7 @@ set(OPENSSL_NO_ASM ON CACHE BOOL "Disable OpenSSL ASM code when building BoringS
 if (LLAMA_BUILD_BORINGSSL)
     set(FIPS OFF CACHE BOOL "Enable FIPS (BoringSSL)")
 
-    set(BORINGSSL_GIT "https://boringssl.googlesource.com/boringssl" CACHE STRING "BoringSSL git repository")
+    set(BORINGSSL_GIT "https://github.com/google/boringssl.git" CACHE STRING "BoringSSL git repository")
     set(BORINGSSL_VERSION "0.20261105.0" CACHE STRING "BoringSSL version")
 
     message(STATUS "Fetching BoringSSL version ${BORINGSSL_VERSION}")

@@ -271,14 +271,28 @@ if (GGML_OPENMP_FETCH)
         set(GGML_OPENMP_INSTALLER_URL "https://github.com/llvm/llvm-project/releases/download/llvmorg-${GGML_OPENMP_LLVM_VERSION}/LLVM-${GGML_OPENMP_LLVM_VERSION}-${GGML_OPENMP_INSTALLER_SUFFIX}.exe")
 
         file(MAKE_DIRECTORY "${GGML_OPENMP_EXTRACT_DIR}")
-        file(DOWNLOAD "${GGML_OPENMP_INSTALLER_URL}" "${GGML_OPENMP_INSTALLER}"
-            EXPECTED_HASH "SHA256=${GGML_OPENMP_INSTALLER_SHA256}"
-            SHOW_PROGRESS
-            STATUS GGML_OPENMP_DOWNLOAD_STATUS)
-        list(GET GGML_OPENMP_DOWNLOAD_STATUS 0 GGML_OPENMP_DOWNLOAD_RESULT)
+        # retry a few times, GitHub release downloads can die mid-transfer
+        # (no EXPECTED_HASH here: it makes file(DOWNLOAD) fatal on any failure, hash is checked below)
+        set(GGML_OPENMP_MAX_ATTEMPTS 3)
+        foreach(GGML_OPENMP_ATTEMPT RANGE 1 ${GGML_OPENMP_MAX_ATTEMPTS})
+            file(DOWNLOAD "${GGML_OPENMP_INSTALLER_URL}" "${GGML_OPENMP_INSTALLER}"
+                SHOW_PROGRESS
+                STATUS GGML_OPENMP_DOWNLOAD_STATUS)
+            list(GET GGML_OPENMP_DOWNLOAD_STATUS 0 GGML_OPENMP_DOWNLOAD_RESULT)
+            if (GGML_OPENMP_DOWNLOAD_RESULT EQUAL 0)
+                file(SHA256 "${GGML_OPENMP_INSTALLER}" GGML_OPENMP_DOWNLOAD_SHA256)
+                if (GGML_OPENMP_DOWNLOAD_SHA256 STREQUAL GGML_OPENMP_INSTALLER_SHA256)
+                    break()
+                endif()
+                set(GGML_OPENMP_DOWNLOAD_RESULT 1)
+                set(GGML_OPENMP_DOWNLOAD_ERROR "sha256 mismatch: ${GGML_OPENMP_DOWNLOAD_SHA256}")
+            else()
+                list(GET GGML_OPENMP_DOWNLOAD_STATUS 1 GGML_OPENMP_DOWNLOAD_ERROR)
+            endif()
+            file(REMOVE "${GGML_OPENMP_INSTALLER}")
+        endforeach()
         if (NOT GGML_OPENMP_DOWNLOAD_RESULT EQUAL 0)
-            list(GET GGML_OPENMP_DOWNLOAD_STATUS 1 GGML_OPENMP_DOWNLOAD_ERROR)
-            message(FATAL_ERROR "Failed to download LLVM OpenMP: ${GGML_OPENMP_DOWNLOAD_ERROR}")
+            message(FATAL_ERROR "Failed to download LLVM OpenMP after ${GGML_OPENMP_MAX_ATTEMPTS} attempts: ${GGML_OPENMP_DOWNLOAD_ERROR}")
         endif()
 
         execute_process(
