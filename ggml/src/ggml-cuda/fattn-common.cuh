@@ -422,7 +422,10 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_pq2_0m(
         const int sum_c_u = ggml_cuda_dp4a(c_byte, u, 0);
         const int sum_u   = ggml_cuda_dp4a(0x01010101, u, 0);
 
-        sum += Q_d * (K_pq2_0m[ib].m * (float) sum_u + K_pq2_0m[ib].d * (float) sum_c_u);
+        const float K_m = K_pq2_0m[ib].m;
+        const float K_d = K_pq2_0m[ib].d;
+
+        sum += Q_d * (K_m * sum_u + K_d * sum_c_u);
     }
 
     return sum;
