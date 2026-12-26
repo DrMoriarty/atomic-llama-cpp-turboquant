@@ -1023,9 +1023,14 @@ jobs:
           evict-old-files: 1d
 
       # Signing runs only on push: PR runs may lack the secrets, and dev
-      # binaries are for internal testing anyway.
+      # binaries are for internal testing anyway. Also skipped when the P12
+      # secret is not configured; the archive is then unsigned.
+      - name: Check code signing config
+        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 == '' }}
+        run: echo "::warning::MACOS_CERTIFICATE_P12 secret not set, skipping macOS code signing - archive will be unsigned"
+
       - name: Import code signing certificate
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' }}
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -1077,13 +1082,13 @@ jobs:
           fi
 
       - name: Sign binaries
-        if: ${{ github.event_name != 'pull_request' }}
+        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' }}
         run: |
           for bin in build/bin/llama-server build/bin/llama-cli build/bin/llama-bench build/bin/llama-perplexity build/bin/llama-quantize; do
             if [ -f "$bin" ]; then
               codesign --force --options runtime --timestamp \
                 --entitlements .github/entitlements.plist \
-                --sign "$CODESIGN_IDENTITY" "$bin"
+                --sign "${CODESIGN_IDENTITY:--}" "$bin"
               codesign --verify --verbose "$bin"
             fi
           done
@@ -1105,7 +1110,7 @@ jobs:
           tar -czf ../llama-turboquant-macos-arm64.tar.gz .
 
       - name: Clean up keychain
-        if: ${{ always() && github.event_name != 'pull_request' }}
+        if: always()
         run: |
           security delete-keychain $KEYCHAIN_PATH 2>/dev/null || true
 
