@@ -32,6 +32,7 @@ jobs:
           evict-old-files: 1d
 
       - name: Import code signing certificate
+        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -87,7 +88,7 @@ jobs:
             if [ -f "$bin" ]; then
               codesign --force --options runtime --timestamp \
                 --entitlements .github/entitlements.plist \
-                --sign "$CODESIGN_IDENTITY" "$bin"
+                --sign "${CODESIGN_IDENTITY:--}" "$bin"
               codesign --verify --verbose "$bin"
             fi
           done
@@ -105,6 +106,7 @@ jobs:
           tar -czf ../llama-turboquant-macos-arm64.tar.gz .
 
       - name: Notarize release archive
+        if: ${{ secrets.APPLE_ID != '' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
