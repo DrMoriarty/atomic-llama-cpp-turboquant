@@ -16,6 +16,9 @@ on:
 jobs:
   macos-arm64:
     runs-on: macos-15  # macos-latest queues for hours (runner capacity); macos-15 is arm64 too
+    env:
+      HAS_CODESIGN_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+      HAS_NOTARY_CREDS: ${{ secrets.APPLE_ID != '' }}
 
     steps:
       - name: Clone
@@ -32,7 +35,7 @@ jobs:
           evict-old-files: 1d
 
       - name: Import code signing certificate
-        if: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+        if: env.HAS_CODESIGN_CERT == 'true'
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -106,7 +109,7 @@ jobs:
           tar -czf ../llama-turboquant-macos-arm64.tar.gz .
 
       - name: Notarize release archive
-        if: ${{ secrets.APPLE_ID != '' }}
+        if: env.HAS_NOTARY_CREDS == 'true'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}

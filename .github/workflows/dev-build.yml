@@ -1008,6 +1008,8 @@ jobs:
 
   macos-arm64:
     runs-on: macos-15  # macos-latest queues for hours (runner capacity); macos-15 is arm64 too
+    env:
+      ENABLE_CODESIGN: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' }}
 
     steps:
       - name: Clone
@@ -1026,11 +1028,11 @@ jobs:
       # binaries are for internal testing anyway. Also skipped when the P12
       # secret is not configured; the archive is then unsigned.
       - name: Check code signing config
-        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 == '' }}
+        if: env.ENABLE_CODESIGN != 'true'
         run: echo "::warning::MACOS_CERTIFICATE_P12 secret not set, skipping macOS code signing - archive will be unsigned"
 
       - name: Import code signing certificate
-        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' }}
+        if: env.ENABLE_CODESIGN == 'true'
         env:
           MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -1082,7 +1084,7 @@ jobs:
           fi
 
       - name: Sign binaries
-        if: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' }}
+        if: env.ENABLE_CODESIGN == 'true'
         run: |
           for bin in build/bin/llama-server build/bin/llama-cli build/bin/llama-bench build/bin/llama-perplexity build/bin/llama-quantize; do
             if [ -f "$bin" ]; then
