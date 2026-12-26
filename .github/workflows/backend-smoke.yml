@@ -52,9 +52,16 @@ jobs:
       GPU_QUERY: ${{ github.event.inputs.gpu_query || 'gpu_name=RTX_5090 num_gpus=1' }}
 
     steps:
-      - name: Skip if backend not selected
+      - name: Skip if backend not selected or key missing
         id: gate
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
         run: |
+          if [ -z "$VAST_API_KEY" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::VAST_API_KEY secret is not set, skipping GPU smoke (set it in repo settings)"
+            exit 0
+          fi
           if echo "$BACKENDS" | grep -qw "${{ matrix.backend }}"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else

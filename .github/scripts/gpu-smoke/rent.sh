@@ -8,6 +8,8 @@
 # out    : iid/host/port appended to $GITHUB_OUTPUT
 set -euo pipefail
 
+[ -n "${VAST_API_KEY:-}" ] || { echo "::error::VAST_API_KEY secret is not set"; exit 1; }
+
 DISK_GB="${DISK_GB:-40}"
 MAX_OFFERS="${MAX_OFFERS:-5}"
 IMAGE="nvidia/cuda:12.8.0-runtime-ubuntu22.04"
