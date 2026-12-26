@@ -71,9 +71,11 @@ ggml_cuda_fattn_instances(${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda SRCS)
 # fattn-tile.cu never dispatches them under GGML_USE_HIP
 list(FILTER SRCS EXCLUDE REGEX "fattn-tile-instance-.*dkq(576|640)")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
-# TurboQuant KV cache (fork): the turbo2/3/4 FA instances are compiled unconditionally,
-# outside GGML_CUDA_FA_QUANTS (keep in sync with ggml-cuda/CMakeLists.txt).
+# TurboQuant KV cache (fork): the turbo2/3/4 and pq2_0m FA vec instances are compiled
+# unconditionally, outside GGML_CUDA_FA_QUANTS (keep in sync with ggml-cuda/CMakeLists.txt).
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-vec-instance-*turbo*.cu")
+list(APPEND GGML_SOURCES_ROCM ${SRCS})
+file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-vec-instance-*pq2_0m*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/fattn-mma-turbo-instance-*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
