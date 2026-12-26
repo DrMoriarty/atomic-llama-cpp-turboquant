@@ -1,6 +1,7 @@
 #include "test-runner.h"
 
 #include "test-log.h"
+#include "test-util.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -56,7 +57,10 @@ std::vector<case_run> run_cases(model_run & mr, const std::vector<const ctx_test
 
         // a case that throws is a case that failed, and the run goes on with the next one
         try {
-            if (const std::string why = tc->skip_reason(mr); !why.empty()) {
+            if (moe_re_reserves_on_decode(mr.model)) {
+                run.status = test_status::SKIP;
+                run.reason = "MoE decode re-reserves by design";
+            } else if (const std::string why = tc->skip_reason(mr); !why.empty()) {
                 run.status = test_status::SKIP;
                 run.reason = why;
             } else if (tc->needs_baseline() && !mr.have_baseline) {

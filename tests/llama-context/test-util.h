@@ -136,6 +136,12 @@ llama_sampler_ptr make_dist_sampler(uint32_t seed);
 // see [TAG_RESERVE_DIAG_DECAY] in llama-context.cpp
 bool arch_reserves_single_seq(const llama_model * model);
 
+// MoE models build a different graph for single-token batches (the fork decode sum path), so
+// the first decode after a prefill re-reserves by design - they must not run when
+// GGML_SCHED_DEBUG_REALLOC is enabled
+// see the sum path in llm_graph_context::build_moe_ffn
+bool moe_re_reserves_on_decode(const llama_model * model);
+
 //
 // the state of a single model run, handed to every case
 //

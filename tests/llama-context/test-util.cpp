@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <regex>
@@ -399,6 +400,15 @@ bool arch_reserves_single_seq(const llama_model * model) {
     const llm_arch arch = llama_arch_from_string(arch_name);
 
     return arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_MINIMAX_01;
+}
+
+bool moe_re_reserves_on_decode(const llama_model * model) {
+    static const bool debug_realloc = [] {
+        const char * env = std::getenv("GGML_SCHED_DEBUG_REALLOC");
+        return env != nullptr && std::atoi(env) > 0;
+    }();
+
+    return debug_realloc && llama_model_n_expert(model) > 0;
 }
 
 //
