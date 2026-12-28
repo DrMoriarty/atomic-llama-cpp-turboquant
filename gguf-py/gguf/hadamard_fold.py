@@ -24,7 +24,7 @@ DEFAULT_BLOCK_SIZE = 512
 # archs the runtime verified to apply the activation transform on every folded weight
 # (llama-model.cpp load_hparams_hadamard)
 SUPPORTED_ARCHS = {
-    "llama", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next", "lfm3", "dflash",
+    "llama", "qwen3", "qwen3moe", "qwen35", "qwen35moe", "qwen3next", "lfm3", "dflash", "flint",
 }
 
 # tensor kinds the runtime folds through build_lora_mm/build_lora_mm_id

@@ -169,6 +169,7 @@ def test_parse_selection_entry_format():
 def test_is_foldable_weight_name(name, expected):
     assert is_foldable_weight_name(name, "llama") is expected
     assert is_foldable_weight_name(name, "dflash") is (expected or name == "fc.weight")
+    assert is_foldable_weight_name(name, "flint") is expected
 
 
 def make_test_gguf(path, arch="llama"):
