@@ -32,11 +32,13 @@ def main() -> None:
                     "and write the prism.hadamard.* metadata set, ready for ternary quantization "
                     "(llama-quantize --tensor-type-file <name>=ptq1_0)")
     parser.add_argument("input", type=Path, help="GGUF format model input filename (BF16/F16); "
-                                                 "the first shard when using --in-place on a split")
+                                                 "a split first shard folds to a split output "
+                                                 "(or folds in place with --in-place)")
     parser.add_argument("extra", nargs="*", metavar="OUTPUT|PATTERN",
                         help="output filename followed by the tensor selection patterns "
                              "(exact name or regex, same entry format as llama-quantize "
-                             "--tensor-type-file); with --in-place only the patterns are given")
+                             "--tensor-type-file); a split input writes OUTPUT-00001-of-NNNNN.gguf "
+                             "style shards; with --in-place only the patterns are given")
     parser.add_argument("--tensor-type-file", type=Path, metavar="FILE",
                         help="file with one selection entry per line, in the --tensor-type-file format; "
                              "the =type part of each entry is ignored")

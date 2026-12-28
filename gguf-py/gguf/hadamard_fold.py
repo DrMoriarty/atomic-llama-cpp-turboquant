@@ -263,12 +263,19 @@ def _enumerate_split_shards(input_path: Path) -> list[Path]:
             f"{input_path} is not the first shard of the split; pass the ...-00001-of-... shard")
     total = int(match.group("total"))
     if total < 2:
-        raise HadamardFoldError(f"{input_path} declares {total} shard(s); in-place folding needs a multi-shard split")
+        raise HadamardFoldError(f"{input_path} declares {total} shard(s); split folding needs a multi-shard split")
     shards = [input_path.with_name(SHARD_NAME_FORMAT.format(match.group("stem"), i + 1, total)) for i in range(total)]
     missing = [s for s in shards if not s.exists()]
     if missing:
         raise HadamardFoldError(f"split shard(s) not found: {', '.join(str(s) for s in missing)}")
     return shards
+
+
+def _split_output_paths(output_path: Path, total: int) -> list[Path]:
+    """Derive the output shard names from the output path: a shard-like name donates its stem."""
+    match = _SHARD_NAME_RE.match(output_path.name)
+    stem = match.group("stem") if match else output_path.stem
+    return [output_path.with_name(SHARD_NAME_FORMAT.format(stem, i + 1, total)) for i in range(total)]
 
 
 def _read_arch(source: Path, reader: GGUFReader) -> str:
@@ -461,6 +468,42 @@ def _rewrite_first_shard(
     os.replace(tmp_path, shard)
 
 
+def _scan_split_shards(
+    shards: list[Path], readers: list[GGUFReader],
+) -> tuple[str, dict[str, ReaderTensor], dict[str, int]]:
+    """Shared split prelude: per-shard checks, split.no/count sanity, cross-shard tensor map."""
+    # every shard is checked before any of them is touched
+    for shard, reader in zip(shards, readers):
+        if reader.endianess != GGUFEndian.LITTLE:
+            raise HadamardFoldError("only little-endian GGUF files are supported")
+        hadamard_keys = [k for k in reader.fields if k.startswith("prism.hadamard.")]
+        if hadamard_keys:
+            raise HadamardFoldError(
+                f"{shard} already has {hadamard_keys[0]!r}; folding a folded model would corrupt it")
+
+    first_reader = readers[0]
+    for i, (shard, reader) in enumerate(zip(shards, readers)):
+        no_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_NO)
+        count_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_COUNT)
+        if no_field is not None and int(no_field.contents()) != i:
+            raise HadamardFoldError(f"{shard}: split.no is {no_field.contents()!r}, expected {i}")
+        if count_field is not None and int(count_field.contents()) != len(shards):
+            raise HadamardFoldError(f"{shard}: split.count is {count_field.contents()!r}, expected {len(shards)}")
+
+    arch = _read_arch(shards[0], first_reader)
+
+    tensors_by_name: dict[str, ReaderTensor] = {}
+    shard_index: dict[str, int] = {}
+    for i, (shard, reader) in enumerate(zip(shards, readers)):
+        for tensor in reader.tensors:
+            if tensor.name in tensors_by_name:
+                raise HadamardFoldError(
+                    f"tensor '{tensor.name}' appears in both {shards[shard_index[tensor.name]]} and {shard}")
+            tensors_by_name[tensor.name] = tensor
+            shard_index[tensor.name] = i
+    return arch, tensors_by_name, shard_index
+
+
 def _fold_gguf_split_in_place(
     input_path: Path,
     patterns: Sequence[str],
@@ -474,39 +517,13 @@ def _fold_gguf_split_in_place(
     shards = _enumerate_split_shards(input_path)
     readers = [GGUFReader(s, mode="r") for s in shards]
 
-    # every shard is checked before any of them is touched
-    for shard, reader in zip(shards, readers):
-        if reader.endianess != GGUFEndian.LITTLE:
-            raise HadamardFoldError("only little-endian GGUF files are supported")
-        hadamard_keys = [k for k in reader.fields if k.startswith("prism.hadamard.")]
-        if hadamard_keys:
-            raise HadamardFoldError(
-                f"{shard} already has {hadamard_keys[0]!r}; folding a folded model would corrupt it")
-
     first_reader = readers[0]
     if first_reader.tensors:
         raise HadamardFoldError(
             f"in-place folding needs a KV-only first shard, but {shards[0]} holds "
             f"{len(first_reader.tensors)} tensor(s); use the output mode instead")
-    for i, (shard, reader) in enumerate(zip(shards, readers)):
-        no_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_NO)
-        count_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_COUNT)
-        if no_field is not None and int(no_field.contents()) != i:
-            raise HadamardFoldError(f"{shard}: split.no is {no_field.contents()!r}, expected {i}")
-        if count_field is not None and int(count_field.contents()) != len(shards):
-            raise HadamardFoldError(f"{shard}: split.count is {count_field.contents()!r}, expected {len(shards)}")
 
-    arch = _read_arch(shards[0], first_reader)
-
-    tensors_by_name: dict[str, ReaderTensor] = {}
-    shard_of: dict[str, Path] = {}
-    for shard, reader in zip(shards, readers):
-        for tensor in reader.tensors:
-            if tensor.name in tensors_by_name:
-                raise HadamardFoldError(
-                    f"tensor '{tensor.name}' appears in both {shard_of[tensor.name]} and {shard}")
-            tensors_by_name[tensor.name] = tensor
-            shard_of[tensor.name] = shard
+    arch, tensors_by_name, shard_index = _scan_split_shards(shards, readers)
 
     selection = parse_selection(patterns, "tensor patterns")
     forward_names, inverse_names = _select_fold_targets(tensors_by_name, selection, arch, fold_embedding)
@@ -528,10 +545,10 @@ def _fold_gguf_split_in_place(
     for name in all_names:
         tensor = tensors_by_name[name]
         signs = signs_table.get(int(tensor.shape[0])) if sign_mode == "explicit" else None
-        if shard_of[name] == shards[0]:
+        if shard_index[name] == 0:
             folded_shard1[name] = fold_tensor(tensor.data, tensor.tensor_type, block_size, signs=signs)
         else:
-            _fold_tensor_bytes_in_place(shard_of[name], tensor, block_size, signs)
+            _fold_tensor_bytes_in_place(shards[shard_index[name]], tensor, block_size, signs)
 
     _rewrite_first_shard(shards[0], first_reader, arch, folded_shard1, version, tied_output,
                          block_size, sign_mode, sign_widths, sign_values, forward_names,
@@ -541,6 +558,92 @@ def _fold_gguf_split_in_place(
         "Hadamard fold in place: H%d, sign_mode=%s, %d folded weight(s), %d inverse-lookup, "
         "tied_output=%s, %d shard(s)",
         block_size, sign_mode, len(forward_names), len(inverse_names), tied_output, len(shards))
+    return FoldResult(
+        weight_names=sorted(forward_names),
+        inverse_weight_names=inverse_names,
+        sign_widths=sign_widths,
+        sign_values=sign_values,
+        tied_output=tied_output,
+        version=version,
+        block_size=block_size,
+        sign_mode=sign_mode,
+    )
+
+
+def _fold_gguf_split_out(
+    input_path: Path,
+    output_path: Path,
+    patterns: Sequence[str],
+    block_size: int,
+    sign_mode: str,
+    seed: int,
+    signs_json: Path | str | None,
+    fold_embedding: bool,
+    gdn_v_grouped: bool,
+) -> FoldResult:
+    """Fold a split into a new split with the same tensor-to-shard layout; only shard 1's KV grows."""
+    shards = _enumerate_split_shards(input_path)
+    readers = [GGUFReader(s, mode="r") for s in shards]
+    out_shards = _split_output_paths(output_path, len(shards))
+
+    overwritten = [dst for src, dst in zip(shards, out_shards) if src == dst]
+    if overwritten:
+        raise HadamardFoldError(
+            f"{overwritten[0]} would overwrite the input shard; use in_place=True to fold without a copy")
+    existing = [s for s in out_shards if s.exists()]
+    if existing:
+        raise HadamardFoldError(f"output shard(s) already exist: {', '.join(str(s) for s in existing)}")
+
+    arch, tensors_by_name, _ = _scan_split_shards(shards, readers)
+
+    selection = parse_selection(patterns, "tensor patterns")
+    forward_names, inverse_names = _select_fold_targets(tensors_by_name, selection, arch, fold_embedding)
+    all_names = forward_names + inverse_names
+    widths = _validate_fold_targets(tensors_by_name, all_names, block_size)
+    signs_table = _build_signs_table(widths, block_size, sign_mode, seed, signs_json)
+    sign_widths = sorted(signs_table)
+    sign_values = [int(v) for w in sign_widths for v in signs_table[w]]
+
+    tied_output = bool(inverse_names) and "output.weight" not in tensors_by_name
+    version = 2 if tied_output else 1
+    if tied_output and not forward_names:
+        # the runtime refuses prism.hadamard.weight_names without entries, even for tied output
+        raise HadamardFoldError(
+            "tied output needs at least one forward-folded weight besides the latent token embedding")
+
+    folded_names = set(all_names)
+    for shard, reader, out_shard in zip(shards, readers, out_shards):
+        folded: dict[str, np.ndarray] = {}
+        for tensor in reader.tensors:
+            if tensor.name in folded_names:
+                signs = signs_table.get(int(tensor.shape[0])) if sign_mode == "explicit" else None
+                folded[tensor.name] = fold_tensor(tensor.data, tensor.tensor_type, block_size, signs=signs)
+
+        writer = GGUFWriter(out_shard, arch=arch, endianess=reader.endianess)
+        alignment = reader.get_field(Keys.General.ALIGNMENT)
+        if alignment is not None:
+            writer.data_alignment = alignment.contents()
+        _copy_reader_kv(writer, reader)
+        if out_shard == out_shards[0]:
+            _add_prism_hadamard_kv(writer, version, tied_output, block_size, sign_mode,
+                                   sign_widths, sign_values, forward_names, inverse_names, gdn_v_grouped)
+        for tensor in reader.tensors:
+            data = folded.get(tensor.name, tensor.data)
+            writer.add_tensor_info(tensor.name, data.shape, data.dtype, tensor.n_bytes,
+                                   raw_dtype=tensor.tensor_type)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_ti_data_to_file()
+        for tensor in reader.tensors:
+            data = folded.get(tensor.name, tensor.data)
+            writer.write_tensor_data(data, tensor_endianess=reader.endianess)
+        writer.close()
+
+    logger.info(
+        "Hadamard fold: H%d, sign_mode=%s, %d folded weight(s), %d inverse-lookup, "
+        "tied_output=%s, %d shard(s) -> %s",
+        block_size, sign_mode, len(forward_names), len(inverse_names), tied_output,
+        len(shards), out_shards[0])
     return FoldResult(
         weight_names=sorted(forward_names),
         inverse_weight_names=inverse_names,
@@ -575,6 +678,11 @@ def fold_gguf(
     shard 1 is rewritten with the prism.hadamard.* set on top of its existing KV, and the folded
     tensors' bytes are patched in place inside shards 2..N. The fold changes neither shape,
     dtype nor tensor size, so this is byte-safe.
+
+    A split first shard without in_place=True is folded into a new split derived from output_path
+    (output-00001-of-NNNNNN.gguf style shards): the input's tensor-to-shard assignment is preserved
+    exactly, shard 1 carries the prism.hadamard.* set on top of its copied KV, shards 2..N carry
+    the folded tensor data.
     """
     input_path = Path(input_path)
     output_path = Path(output_path) if output_path is not None else None
@@ -594,8 +702,9 @@ def fold_gguf(
     if output_path is None:
         raise HadamardFoldError("an output path is required when in_place is False")
     if _SHARD_NAME_RE.match(input_path.name) is not None:
-        raise HadamardFoldError(
-            f"{input_path} is a split model; use in_place=True to fold it without creating a copy")
+        return _fold_gguf_split_out(
+            input_path, output_path, patterns, block_size, sign_mode, seed, signs_json,
+            fold_embedding, gdn_v_grouped)
 
     reader = GGUFReader(input_path, mode="r")
     if reader.endianess != GGUFEndian.LITTLE:
