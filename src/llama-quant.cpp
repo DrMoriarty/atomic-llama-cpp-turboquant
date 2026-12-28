@@ -1,4 +1,5 @@
 #include "llama-impl.h"
+#include "llama-hadamard.h"
 #include "llama-model.h"
 #include "llama-model-loader.h"
 #include "llama-ext.h"
@@ -8,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +17,8 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <memory>
+#include <set>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -226,6 +230,193 @@ struct tensor_metadata {
     bool            allows_quantization;
     bool            requires_imatrix;
 };
+
+// --fold state: the tensors this run folds with the block FWHT before quantization
+// (W_f = W*D*H with identity signs, the gguf_hadamard_fold algorithm)
+struct hadamard_fold_state {
+    uint32_t block_size = 512;
+    bool gdn_v_grouped = false;
+    bool tied_output = false;
+    uint32_t version = 1;
+    std::vector<std::string> forward; // folded matmul weights, written sorted
+    std::vector<std::string> inverse; // latent tables folded for inverse-after-lookup
+    std::set<std::string> all;        // every tensor whose data this run folds
+};
+
+// mirrors llama_model_base::load_hparams_hadamard is_foldable_weight
+static bool hadamard_is_foldable_weight(const std::string & name, llm_arch arch) {
+    static const char * kinds[] = {
+        "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
+        "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
+        "ssm_out", "nextn.draft_head",
+        "shortconv.in_proj", "shortconv.out_proj",
+    };
+    if (arch == LLM_ARCH_DFLASH && name == "fc.weight") { return true; }
+    if (name == "output.weight") { return true; }
+    if (name.compare(0, 4, "blk.") != 0) { return false; }
+    size_t pos = 4;
+    while (pos < name.size() && isdigit((unsigned char) name[pos])) { pos++; }
+    if (pos == 4 || pos >= name.size() || name[pos] != '.') { return false; }
+    pos++;
+    if (arch == LLM_ARCH_DFLASH &&
+        (name.compare(pos, std::string::npos, "attn_conv_proj.weight") == 0 ||
+         name.compare(pos, std::string::npos, "ffn_conv_proj.weight") == 0)) {
+        return true;
+    }
+    for (const char * kind : kinds) {
+        const std::string suffix = std::string(kind) + ".weight";
+        if (name.compare(pos, std::string::npos, suffix) == 0) { return true; }
+    }
+    return false;
+}
+
+// resolve the --fold request into the list of tensors this run folds, refusing
+// impossible requests before any work starts (mirrors gguf.hadamard_fold.fold_gguf)
+static hadamard_fold_state hadamard_fold_setup(
+        const llama_model_loader & ml, const llama_model & model,
+        const llama_model_fold_params * fold, const std::string & fname_inp) {
+    hadamard_fold_state st;
+    st.block_size = fold->block_size ? fold->block_size : 512;
+    st.gdn_v_grouped = fold->gdn_v_grouped;
+
+    // folding a folded model would corrupt it
+    for (int64_t i = 0; i < gguf_get_n_kv(ml.metadata); i++) {
+        if (std::string(gguf_get_key(ml.metadata, i)).compare(0, 15, "prism.hadamard.") == 0) {
+            throw std::runtime_error(format("%s already has %s; folding a folded model would corrupt it",
+                fname_inp.c_str(), gguf_get_key(ml.metadata, i)));
+        }
+    }
+
+    // only archs the runtime verified to apply the activation transform on every folded weight
+    switch (model.arch) {
+        case LLM_ARCH_LLAMA:
+        case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN35:
+        case LLM_ARCH_QWEN35MOE:
+        case LLM_ARCH_QWEN3NEXT:
+        case LLM_ARCH_LFM3:
+        case LLM_ARCH_DFLASH:
+        case LLM_ARCH_FLINT:
+            break;
+        default:
+            throw std::runtime_error(format(
+                "--fold: arch '%s' is not verified to apply the activation transform to all folded weights",
+                llm_arch_name(model.arch)));
+    }
+
+    std::vector<std::regex> patterns;
+    if (fold->patterns) {
+        for (const char * const * p = fold->patterns; * p != nullptr; p++) {
+            patterns.emplace_back(* p);
+        }
+    }
+
+    bool has_output_weight = false;
+    bool has_token_embd = false;
+    for (const auto & it : ml.weights_map) {
+        const std::string name(it.first);
+        if (name == "output.weight") { has_output_weight = true; }
+        if (name == "token_embd.weight") { has_token_embd = true; }
+
+        if (!patterns.empty()) {
+            bool matched = false;
+            for (const auto & rx : patterns) {
+                if (std::regex_search(name, rx)) { matched = true; break; }
+            }
+            if (!matched) { continue; }
+            if (name == "token_embd.weight" && !fold->fold_embedding) {
+                throw std::runtime_error(
+                    "--fold: token_embd.weight is not a forward-foldable weight; "
+                    "use --fold-embedding to fold it as a latent table");
+            }
+        } else if (name == "token_embd.weight") {
+            continue;
+        }
+
+        if (!hadamard_is_foldable_weight(name, model.arch)) {
+            // norms, biases and other non-matmul weights are safe to leave unrotated
+            LLAMA_LOG_WARN("%s: --fold skips '%s': not on a verified Hadamard-aware matmul path\n",
+                __func__, name.c_str());
+            continue;
+        }
+        st.forward.push_back(name);
+    }
+
+    if (fold->fold_embedding) {
+        if (!has_token_embd) {
+            throw std::runtime_error("--fold-embedding needs a token_embd.weight tensor");
+        }
+        st.inverse.push_back("token_embd.weight");
+    }
+    if (st.forward.empty() && st.inverse.empty()) {
+        throw std::runtime_error("--fold: no tensor matched the fold patterns");
+    }
+
+    const auto validate = [&](const std::string & name) {
+        const auto it = ml.weights_map.find(name);
+        GGML_ASSERT(it != ml.weights_map.end());
+        const ggml_tensor * tensor = it->second.tensor;
+        if (tensor->type != GGML_TYPE_BF16 && tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("--fold: tensor '%s' has type %s; only BF16/F16/F32 sources can be folded",
+                name.c_str(), ggml_type_name(tensor->type)));
+        }
+        if (ggml_n_dims(tensor) < 2) {
+            throw std::runtime_error(format("--fold: tensor '%s' has no input dimension to rotate", name.c_str()));
+        }
+        if (tensor->ne[0] % st.block_size != 0) {
+            throw std::runtime_error(format(
+                "--fold: block size %u does not divide input dimension %lld of '%s' (--fold does not pad)",
+                st.block_size, (long long) tensor->ne[0], name.c_str()));
+        }
+    };
+    for (const std::string & name : st.forward) { validate(name); }
+    for (const std::string & name : st.inverse) { validate(name); }
+
+    st.tied_output = !st.inverse.empty() && !has_output_weight;
+    st.version = st.tied_output ? 2 : 1;
+    if (st.tied_output && st.forward.empty()) {
+        // the runtime refuses prism.hadamard.weight_names without entries, even for tied output
+        throw std::runtime_error(
+            "--fold: tied output needs at least one forward-folded weight besides the latent token embedding");
+    }
+
+    for (const std::string & name : st.forward) { st.all.insert(name); }
+    for (const std::string & name : st.inverse) { st.all.insert(name); }
+
+    LLAMA_LOG_INFO("%s: Hadamard fold: H%u, sign_mode=identity, %d folded weight(s), %d inverse-lookup, tied_output=%s\n",
+        __func__, st.block_size, (int) st.forward.size(), (int) st.inverse.size(), st.tied_output ? "true" : "false");
+
+    return st;
+}
+
+// write the prism.hadamard.* set describing exactly the tensors folded in this run
+static void hadamard_write_kv(gguf_context * ctx_out, const llama_model_loader & ml, const hadamard_fold_state & st) {
+    gguf_set_val_u32 (ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_VERSION).c_str(), st.version);
+    gguf_set_val_bool(ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT).c_str(), st.tied_output);
+    gguf_set_val_u32 (ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_BLOCK_SIZE).c_str(), st.block_size);
+    gguf_set_val_str (ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_TRANSFORM).c_str(), "normalized-sylvester-walsh-hadamard");
+    gguf_set_val_str (ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_AXIS).c_str(), "input-last-dimension");
+    gguf_set_val_str (ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_SIGN_MODE).c_str(), "identity");
+
+    std::vector<std::string> sorted_names(st.forward.begin(), st.forward.end());
+    std::sort(sorted_names.begin(), sorted_names.end());
+    std::vector<const char *> names;
+    names.reserve(sorted_names.size());
+    for (const auto & name : sorted_names) { names.push_back(name.c_str()); }
+    gguf_set_arr_str(ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_WEIGHT_NAMES).c_str(), names.data(), names.size());
+
+    if (!st.inverse.empty()) {
+        names.clear();
+        for (const auto & name : st.inverse) { names.push_back(name.c_str()); }
+        gguf_set_arr_str(ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES).c_str(), names.data(), names.size());
+    }
+
+    gguf_set_val_bool(ctx_out, ml.llm_kv(LLM_KV_PRISM_HADAMARD_GDN_V_GROUPED).c_str(), st.gdn_v_grouped);
+}
+
 
 // dequantization
 static void llama_tensor_dequantize_impl(ggml_type type,
@@ -3330,6 +3521,21 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     model->load_hparams(ml);
     model->load_stats  (ml);
 
+    // resolve --fold before any work starts, so impossible requests are refused cleanly
+    std::unique_ptr<hadamard_fold_state> fold_state;
+    if (params->fold) {
+        if (params->prune_layers) {
+            throw std::runtime_error("--fold and --prune-layers cannot be used together");
+        }
+        if (params->imatrix) {
+            LLAMA_LOG_WARN("%s: --fold passes the imatrix through unchanged; the importance data was "
+                "computed on the unfolded weights while the fold permutes the input dimensions, "
+                "so it does not describe the rotated columns (prefer an imatrix computed on a folded copy)\n", __func__);
+        }
+        fold_state.reset(new hadamard_fold_state(
+            hadamard_fold_setup(ml, *model, params->fold, fname_inp)));
+    }
+
     quantize_state_impl qs(*model, params);
 
     if (params->only_copy) { ftype = ml.ftype; }
@@ -3400,6 +3606,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     // copy the KV pairs from the input file
     gguf_set_kv     (ctx_out.get(), ml.metadata);
+    if (fold_state) {
+        hadamard_write_kv(ctx_out.get(), ml, *fold_state);
+    }
     gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
     gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
 
@@ -3758,6 +3967,20 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             return ml.load_data_range(weight, offs, size, read_data.data());
         };
 
+        // folded tensors get their rows rotated in memory before any quantization or copy;
+        // the fold keeps type and size, so the output layout is unchanged
+        const bool do_fold = fold_state && fold_state->all.count(metadata[i].name) > 0;
+        const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+        std::vector<no_init<uint8_t>> fold_buf;
+        auto load_folded_range = [&](size_t offs, size_t size) -> const void * {
+            const void * src = load_range(offs, size);
+            if (!do_fold) { return src; }
+            GGML_ASSERT(offs % row_bytes == 0 && size % row_bytes == 0);
+            if (fold_buf.size() < size) { fold_buf.resize(size); }
+            llama_hadamard_fold_data(src, fold_buf.data(), tensor->type, size/row_bytes, tensor->ne[0], fold_state->block_size);
+            return fold_buf.data();
+        };
+
         LLAMA_LOG_INFO("[%4d/%4d] %-36s - [%s], type = %6s, ",
             ++idx, ml.n_tensors, ggml_get_name(tensor), llama_format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
 
@@ -3795,7 +4018,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                 for (size_t offs = 0; offs < tensor_size; offs += slab_size) {
                     const size_t size = std::min(slab_size, tensor_size - offs);
-                    fout.write((const char *) load_range(offs, size), size);
+                    fout.write((const char *) load_folded_range(offs, size), size);
                 }
             } else {
                 const float * imatrix = nullptr;
@@ -3863,7 +4086,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
                     const int64_t nelements_cur = nrows_cur * n_per_row;
 
-                    const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
+                    const void * src = load_folded_range(ir*row_size_src, nrows_cur*row_size_src);
 
                     const float * f32_data;
                     if (tensor->type == GGML_TYPE_F32) {
@@ -3967,7 +4190,8 @@ llama_model_quantize_params llama_model_quantize_default_params() {
         /*.target_exclude              =*/ nullptr,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
-        /*.tensor_stats                =*/ nullptr
+        /*.tensor_stats                =*/ nullptr,
+        /*.fold                        =*/ nullptr
     };
 
     return result;

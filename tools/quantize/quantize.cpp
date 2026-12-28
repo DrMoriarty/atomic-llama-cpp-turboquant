@@ -131,7 +131,7 @@ static bool try_parse_ftype(const std::string & ftype_str_in, llama_ftype & ftyp
 static void usage(const char * executable) {
     printf("usage: %s [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n", executable);
     printf("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
-    printf("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
+    printf("       [--fold] [--fold-block-size] [--fold-embedding] [--fold-gdn-v-grouped] [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
     printf("       [--tensor-stats]\n");
     printf("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     printf("  --allow-requantize\n");
@@ -166,6 +166,21 @@ static void usage(const char * executable) {
     printf("                                      WARNING: this is an advanced option, use with care.\n");
     printf("  --tensor-stats file_name\n");
     printf("                                      write one JSON line per tensor with the quantization error (nmse, cos, max_err) against the input\n");
+    printf("  --fold[=pattern1,pattern2,...]\n");
+    printf("                                      fold W_f = W*D*H (block FWHT, identity signs) into the tensor data\n");
+    printf("                                      right before it is quantized and write the prism.hadamard.* metadata set,\n");
+    printf("                                      so PTQ1_0/PQ2_0 quantize straight from the unfolded source;\n");
+    printf("                                      patterns are regexes in the --tensor-type-file name format, comma-separated,\n");
+    printf("                                      attached as --fold=P1,P2; bare --fold folds every foldable weight.\n");
+    printf("                                      refuses input that already carries prism.hadamard.* metadata;\n");
+    printf("                                      only identity signs are supported, use gguf_hadamard_fold for explicit signs\n");
+    printf("  --fold-block-size n\n");
+    printf("                                      FWHT block size for --fold, a power of two dividing every folded input\n");
+    printf("                                      dimension (default 512; no padding is applied)\n");
+    printf("  --fold-embedding\n");
+    printf("                                      also fold token_embd.weight as an inverse-after-lookup latent table\n");
+    printf("  --fold-gdn-v-grouped\n");
+    printf("                                      declare the GDN ssm_out projection kept in grouped V head order\n");
     printf("  --keep-split\n");
     printf("                                      generate quantized model in the same shards as input\n");
     printf("  --override-kv KEY=TYPE:VALUE\n");
@@ -191,7 +206,8 @@ static void usage(const char * executable) {
     printf("                                      advanced option for --target-bpw/--target-size; may be specified multiple times\n\n");
     printf("note: --include-weights and --exclude-weights cannot be used together\n");
     printf("      --target-bpw and --target-size cannot be used together\n");
-    printf("      --exclude-weights excludes tensor NAMES, while --target-exclude excludes quant TYPES\n\n");
+    printf("      --exclude-weights excludes tensor NAMES, while --target-exclude excludes quant TYPES\n");
+    printf("      --fold and --prune-layers cannot be used together\n\n");
     printf("-----------------------------------------------------------------------------\n");
     printf(" allowed quantization types\n");
     printf("-----------------------------------------------------------------------------\n\n");
@@ -634,6 +650,12 @@ int llama_quantize(int argc, char ** argv) {
     float target_bpw = -1.0f;
     int64_t target_size = -1;
 
+    // --fold state
+    llama_model_fold_params fold_params = {};
+    std::vector<std::string> fold_patterns;
+    std::vector<const char *> fold_pattern_ptrs;
+    bool fold_requested = false;
+
     for (; arg_idx < argc && strncmp(argv[arg_idx], "--", 2) == 0; arg_idx++) {
         if (strcmp(argv[arg_idx], "--leave-output-tensor") == 0) {
             params.quantize_output_tensor = false;
@@ -721,6 +743,33 @@ int llama_quantize(int argc, char ** argv) {
             params.tensor_stats = argv[++arg_idx];
         } else if (strcmp(argv[arg_idx], "--keep-split") == 0) {
             params.keep_split = true;
+        } else if (strcmp(argv[arg_idx], "--fold") == 0 || strncmp(argv[arg_idx], "--fold=", 7) == 0) {
+            fold_requested = true;
+            // an optional comma-separated regex selection, attached as --fold=P1,P2;
+            // bare --fold folds every foldable weight
+            const char * sep = argv[arg_idx] + 6;
+            if (sep[0] == '=') {
+                sep++;
+                if (sep[0]) {
+                    for (const auto & pattern : string_split<std::string>(sep, ',')) {
+                        if (!pattern.empty()) { fold_patterns.push_back(pattern); }
+                    }
+                }
+            }
+        } else if (strcmp(argv[arg_idx], "--fold-block-size") == 0) {
+            if (arg_idx == argc-1) {
+                usage(argv[0]);
+            }
+            const int bs = atoi(argv[++arg_idx]);
+            if (bs <= 0 || (bs & (bs - 1)) != 0) {
+                fprintf(stderr, "%s: invalid --fold-block-size '%s' (must be a power of two)\n", __func__, argv[arg_idx]);
+                return 1;
+            }
+            fold_params.block_size = (uint32_t) bs;
+        } else if (strcmp(argv[arg_idx], "--fold-embedding") == 0) {
+            fold_params.fold_embedding = true;
+        } else if (strcmp(argv[arg_idx], "--fold-gdn-v-grouped") == 0) {
+            fold_params.gdn_v_grouped = true;
         } else if (strcmp(argv[arg_idx], "--max-buffer-size") == 0) {
             if (arg_idx == argc-1) {
                 usage(argv[0]);
@@ -839,6 +888,13 @@ int llama_quantize(int argc, char ** argv) {
     }
     if (target_size != -1) {
         params.target_size = target_size;
+    }
+    if (fold_requested) {
+        // build the NULL-terminated pattern list for the fold request
+        for (const auto & pattern : fold_patterns) { fold_pattern_ptrs.push_back(pattern.c_str()); }
+        fold_pattern_ptrs.push_back(nullptr);
+        fold_params.patterns = fold_patterns.empty() ? nullptr : fold_pattern_ptrs.data();
+        params.fold = &fold_params;
     }
 
     llama_backend_init();

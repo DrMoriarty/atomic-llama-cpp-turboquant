@@ -71,6 +71,7 @@ Advanced options:
 * `--target-size` automatically choose quant types to meet a file size target
 * `--state-file` file name to store or load the bpw/size scores. If left unspecified it defaults to `<model name>-<hash>.bpw_state`; progress is automatically preserved upon interruptions (SIGTERM or Ctrl-C) allowing execution of the same command to resume the process
 * `--target-exclude` comma-separated list of quant types (names or ordinals) that automatic quant type selection must ignore; for use with `--target-bpw`/`--target-size`. May be specified multiple times. A state checkpoint is not written while this option is active
+* `--fold[=P1,P2,...]` fold W_f = W*D*H (block FWHT) into the tensor data right before it is quantized and write the prism.hadamard.* metadata set, so the Prism types (`PTQ1_0`, `PQ2_0`) quantize straight from the unfolded source; see [docs/hadamard-fold.md](../docs/hadamard-fold.md)
 
 When using `--target-bpw` or `--target-size`, any tensors specified by `--tensor-type`, `--token-embedding-type`, or `--output-tensor-type` retain their defined types, with their total size counted toward the overall target. Quantization will fail if the budget allocated to these tensors leaves insufficient capacity for the remainder of the model.
 

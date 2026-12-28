@@ -1,5 +1,6 @@
 import json
 import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -695,3 +696,190 @@ def test_split_out_cli(tmp_path):
     for name in fields["prism.hadamard.weight_names"]:
         expected = fold_tensor(tensors[name], GGMLQuantizationType.BF16, 256)
         np.testing.assert_array_equal(folded[name], expected)
+
+
+# ---------------------------------------------------------------------------
+# fold-on-quantize: llama-quantize --fold vs the two-step path
+# (gguf_hadamard_fold -> llama-quantize on the fold copy)
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).parent.parent.parent
+QUANTIZE_BIN = Path(os.environ.get("LLAMA_QUANTIZE_BIN", str(REPO_ROOT / "build" / "bin" / "llama-quantize")))
+
+requires_llama_quantize = pytest.mark.skipif(
+    not QUANTIZE_BIN.exists(), reason=f"llama-quantize binary not found at {QUANTIZE_BIN}")
+
+TQ_PATTERN = r"blk\.0\.(attn_q|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down)\.weight"
+
+
+def make_quantize_fixture(path: Path) -> dict[str, np.ndarray]:
+    """A small loadable llama model: BF16 matmul weights, F32 norms, a minimal vocab."""
+    writer = GGUFWriter(path, "llama")
+    writer.add_uint32("llama.context_length", 512)
+    writer.add_uint32("llama.embedding_length", 512)
+    writer.add_uint32("llama.feed_forward_length", 1024)
+    writer.add_uint32("llama.block_count", 1)
+    writer.add_uint32("llama.attention.head_count", 8)
+    writer.add_uint32("llama.attention.head_count_kv", 8)
+    writer.add_uint32("llama.rope.dimension_count", 64)
+    writer.add_float32("llama.attention.layer_norm_rms_epsilon", 1e-5)
+    writer.add_string("general.name", "fold-on-quantize-test")
+    writer.add_tokenizer_model("llama")
+    toks = ["<unk>", "<s>", "</s>"] + ["t%d" % i for i in range(61)]
+    writer.add_token_list(toks)
+    writer.add_token_scores([0.0] * len(toks))
+    writer.add_token_types([2, 3, 3] + [1] * (len(toks) - 3))
+
+    rng = np.random.default_rng(23)
+    norm_f32 = lambda n: np.ones(n, dtype=np.float32) * 1.02
+    tensors = {
+        "token_embd.weight": (rng.standard_normal((64, 512)) * 0.05).astype(np.float32),
+        "blk.0.attn_norm.weight": norm_f32(512),
+        "blk.0.attn_q.weight": (rng.standard_normal((512, 512)) * 0.05),
+        "blk.0.attn_k.weight": (rng.standard_normal((512, 512)) * 0.05),
+        "blk.0.attn_v.weight": (rng.standard_normal((512, 512)) * 0.05),
+        "blk.0.attn_output.weight": (rng.standard_normal((512, 512)) * 0.05),
+        "blk.0.ffn_norm.weight": norm_f32(512),
+        "blk.0.ffn_gate.weight": (rng.standard_normal((1024, 512)) * 0.05),
+        "blk.0.ffn_up.weight": (rng.standard_normal((1024, 512)) * 0.05),
+        "blk.0.ffn_down.weight": (rng.standard_normal((512, 1024)) * 0.05),
+        "output_norm.weight": norm_f32(512),
+        "output.weight": (rng.standard_normal((64, 512)) * 0.05),
+    }
+    for name, data in tensors.items():
+        if name.endswith("norm.weight"):
+            writer.add_tensor(name, data)
+            continue
+        f32 = data.astype(np.float32)
+        u32 = f32.view(np.uint32)
+        rounded = u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+        bits = (rounded & np.uint32(0xFFFF0000)) >> np.uint32(16)
+        writer.add_tensor(name, bits.astype(np.uint16).view(np.uint8).reshape(f32.shape[:-1] + (f32.shape[-1] * 2,)),
+                          raw_dtype=GGMLQuantizationType.BF16)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return tensors
+
+
+def run_llama_quantize(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run([str(QUANTIZE_BIN)] + args, capture_output=True, text=True)
+
+
+def two_step_baseline(tmp_path: Path, src: Path, out: Path, pattern: str,
+                      block_size: int = DEFAULT_BLOCK_SIZE) -> None:
+    """gguf_hadamard_fold -> llama-quantize on the fold copy."""
+    folded = tmp_path / "folded-copy.gguf"
+    result = subprocess.run(
+        [sys.executable, str(FOLD_SCRIPT), str(src), str(folded), pattern,
+         "--block-size", str(block_size), "--sign-mode", "identity"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    quantized = run_llama_quantize([str(folded), str(out), "PTQ1_0"])
+    assert quantized.returncode == 0, quantized.stderr
+
+
+@requires_llama_quantize
+def test_fold_on_quantize_matches_two_step(tmp_path):
+    src = tmp_path / "src.gguf"
+    make_quantize_fixture(src)
+    src_hash = file_hash(src)
+    src_stat = src.stat()
+
+    out_base = tmp_path / "out-base.gguf"
+    two_step_baseline(tmp_path, src, out_base, TQ_PATTERN)
+
+    out_one = tmp_path / "out-one.gguf"
+    result = run_llama_quantize(["--fold=" + TQ_PATTERN, str(src), str(out_one), "PTQ1_0"])
+    assert result.returncode == 0, result.stderr
+
+    # the one-shot path must produce the same file as the two-step path
+    assert file_hash(out_base) == file_hash(out_one)
+
+    # the prism.hadamard.* set describes exactly the folded tensors
+    fields = {k: f.contents() for k, f in GGUFReader(out_one).fields.items() if k.startswith("prism.hadamard.")}
+    assert fields["prism.hadamard.version"] == 1
+    assert fields["prism.hadamard.tied_output"] is False
+    assert fields["prism.hadamard.block_size"] == DEFAULT_BLOCK_SIZE
+    assert fields["prism.hadamard.sign_mode"] == "identity"
+    assert fields["prism.hadamard.weight_names"] == sorted([
+        "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight"])
+    assert "prism.hadamard.sign_widths" not in fields
+    assert "prism.hadamard.inverse_weight_names" not in fields
+
+    # the source is never modified
+    assert file_hash(src) == src_hash
+    assert src.stat().st_mtime_ns == src_stat.st_mtime_ns
+    assert src.stat().st_size == src_stat.st_size
+
+
+@requires_llama_quantize
+def test_fold_on_quantize_split_matches_two_step(tmp_path):
+    # 2-shard split source, quantized with --keep-split on both paths
+    src = tmp_path / "src.gguf"
+    make_quantize_fixture(src)
+    split_result = subprocess.run(
+        [str(QUANTIZE_BIN.parent / "llama-gguf-split"), "--split-max-tensors", "6",
+         str(src), str(tmp_path / "split.gguf")],
+        capture_output=True, text=True,
+    )
+    assert split_result.returncode == 0, split_result.stderr
+    shards = [tmp_path / f"split.gguf-{i + 1:05d}-of-00002.gguf" for i in range(2)]
+    assert all(s.exists() for s in shards)
+    src_stats = [(s.stat().st_mtime_ns, s.stat().st_size) for s in shards]
+
+    out_base = tmp_path / "out-base.gguf"
+    folded = tmp_path / "folded.gguf"
+    fold_result = subprocess.run(
+        [sys.executable, str(FOLD_SCRIPT), str(shards[0]), str(folded), TQ_PATTERN,
+         "--block-size", str(DEFAULT_BLOCK_SIZE), "--sign-mode", "identity"],
+        capture_output=True, text=True,
+    )
+    assert fold_result.returncode == 0, fold_result.stderr
+    quantized = run_llama_quantize(["--keep-split", str(tmp_path / "folded-00001-of-00002.gguf"), str(out_base), "PTQ1_0"])
+    assert quantized.returncode == 0, quantized.stderr
+
+    out_one = tmp_path / "out-one.gguf"
+    result = run_llama_quantize(
+        ["--fold=" + TQ_PATTERN, "--keep-split", str(shards[0]), str(out_one), "PTQ1_0"])
+    assert result.returncode == 0, result.stderr
+
+    for i in range(2):
+        base = tmp_path / f"out-base-{i + 1:05d}-of-00002.gguf"
+        one = tmp_path / f"out-one-{i + 1:05d}-of-00002.gguf"
+        assert base.exists() and one.exists()
+        assert file_hash(base) == file_hash(one), f"shard {i + 1} differs"
+
+    # the source shards are never modified
+    assert [(s.stat().st_mtime_ns, s.stat().st_size) for s in shards] == src_stats
+
+
+@requires_llama_quantize
+def test_fold_on_quantize_refuses_folded_input(tmp_path):
+    src = tmp_path / "src.gguf"
+    make_quantize_fixture(src)
+    out = tmp_path / "out.gguf"
+    assert run_llama_quantize(["--fold=" + TQ_PATTERN, str(src), str(out), "PTQ1_0"]).returncode == 0
+
+    # folding a folded model would corrupt it: refused before any work starts
+    again = run_llama_quantize(["--fold=" + TQ_PATTERN, str(out), str(tmp_path / "twice.gguf"), "PTQ1_0"])
+    assert again.returncode != 0
+    assert "folding a folded model would corrupt it" in again.stderr
+    assert not (tmp_path / "twice.gguf").exists()
+
+
+@requires_llama_quantize
+def test_fold_on_quantize_rejects_bad_block_size(tmp_path):
+    src = tmp_path / "src.gguf"
+    make_quantize_fixture(src)
+    out = tmp_path / "out.gguf"
+    # block size must divide every folded input dimension (256 does not divide 1024? it does;
+    # use a non-power-of-two size, refused by the CLI parser)
+    result = run_llama_quantize(["--fold=" + TQ_PATTERN, "--fold-block-size", "300",
+                                 str(src), str(out), "PTQ1_0"])
+    assert result.returncode != 0
+    assert "power of two" in result.stderr

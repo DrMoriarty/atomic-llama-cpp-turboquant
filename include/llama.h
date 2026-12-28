@@ -480,6 +480,16 @@ extern "C" {
     };
 
     // model quantization parameters
+    // Hadamard fold request: fold W_f = W*D*H (block FWHT, identity signs) into the tensor
+    // data right before it is quantized, and write the prism.hadamard.* metadata set that
+    // describes exactly the folded weights. The source file is never modified.
+    typedef struct llama_model_fold_params {
+        const char * const * patterns; // regex selection (re.search), NULL-terminated; NULL or empty folds every foldable weight
+        uint32_t block_size;           // FWHT block size, power of two, must divide every folded input dimension (0 = default 512)
+        bool fold_embedding;           // also fold token_embd.weight as an inverse-after-lookup latent table
+        bool gdn_v_grouped;            // declare the GDN ssm_out projection kept in grouped V head order
+    } llama_model_fold_params;
+
     typedef struct llama_model_quantize_params {
         int32_t nthread;                                            // number of threads to use for quantizing, if <=0 will use std::thread::hardware_concurrency()
         enum llama_ftype ftype;                                     // quantize to this llama_ftype
@@ -506,6 +516,7 @@ extern "C" {
         ggml_abort_callback abort_callback;                         // callback to abort quantization
         void * abort_callback_data;                                 // pointer to user data for abort_callback
         const char * tensor_stats;                                  // JSONL file for per-tensor quantization errors, NULL to disable
+        const struct llama_model_fold_params * fold;                // Hadamard fold request, NULL to disable
     } llama_model_quantize_params;
 
     typedef struct llama_logit_bias {
