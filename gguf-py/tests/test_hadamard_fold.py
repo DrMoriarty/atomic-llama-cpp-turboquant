@@ -1,4 +1,9 @@
 import json
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -341,3 +346,211 @@ def test_fold_gguf_explicit_signs_missing_width(tmp_path):
     with pytest.raises(HadamardFoldError, match="has no vector for input width"):
         fold_gguf(src, out, ["blk\\.0\\.(attn_q|ffn_down)\\.weight"], block_size=256,
                   sign_mode="explicit", signs_json=signs)
+
+
+FOLD_SCRIPT = Path(__file__).parent.parent / "gguf" / "scripts" / "gguf_hadamard_fold.py"
+
+
+def make_split_tensors() -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(77)
+    return {
+        "blk.0.attn_q.weight": f32_to_bf16(rng.standard_normal((256, 512)) * 0.05),
+        "blk.0.ffn_gate_exps.weight": f32_to_bf16(rng.standard_normal((128, 512)) * 0.05),
+        "blk.0.ffn_down_exps.weight": f32_to_bf16(rng.standard_normal((512, 256)) * 0.05),
+        "blk.0.attn_q_norm.weight": f32_to_bf16(rng.standard_normal(256) * 0.01),
+    }
+
+
+def make_split_gguf(tmp_path: Path, tensors: dict[str, np.ndarray], stem: str = "split-model",
+                    n_shards: int = 3) -> list[Path]:
+    """A split like llama-quantize --keep-split makes: shard 1 KV-only, shards 2..N with the tensors."""
+    shard_names = [f"{stem}-{i + 1:05d}-of-{n_shards:05d}.gguf" for i in range(n_shards)]
+    shards = [tmp_path / name for name in shard_names]
+    per_shard: list[dict[str, np.ndarray]] = [{} for _ in range(n_shards)]
+    for i, (name, data) in enumerate(tensors.items()):
+        per_shard[1 + i % (n_shards - 1)][name] = data
+
+    writer = GGUFWriter(shards[0], "flint")
+    writer.add_uint16("split.no", 0)
+    writer.add_uint16("split.count", n_shards)
+    writer.add_int32("split.tensors.count", len(tensors))
+    writer.add_string("general.name", "hadamard-fold-split-test")
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    for i in range(1, n_shards):
+        writer = GGUFWriter(shards[i], "flint")
+        writer.add_uint16("split.no", i)
+        writer.add_uint16("split.count", n_shards)
+        writer.add_int32("split.tensors.count", len(tensors))
+        for name, data in per_shard[i].items():
+            writer.add_tensor(name, data, raw_dtype=GGMLQuantizationType.BF16)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+    return shards
+
+
+def file_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_split_in_place_matches_single_file_fold(tmp_path):
+    tensors = make_split_tensors()
+    shards = make_split_gguf(tmp_path, tensors)
+
+    # reference: the same tensors folded through the single-file path
+    single = tmp_path / "single.gguf"
+    writer = GGUFWriter(single, "flint")
+    for name, data in tensors.items():
+        writer.add_tensor(name, data, raw_dtype=GGMLQuantizationType.BF16)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    reference = fold_gguf(single, tmp_path / "single-folded.gguf",
+                          ["blk\\.0\\.(attn_q|ffn_(gate|down)_exps)\\.weight"], block_size=256)
+
+    result = fold_gguf(shards[0], None, ["blk\\.0\\.(attn_q|ffn_(gate|down)_exps)\\.weight"],
+                       block_size=256, in_place=True)
+    assert result.weight_names == reference.weight_names
+    assert result.inverse_weight_names == reference.inverse_weight_names
+    assert result.version == reference.version and not result.tied_output
+    assert result.block_size == reference.block_size and result.sign_mode == reference.sign_mode
+
+    # shard 1: KV-only, full prism.hadamard.* set on top of the existing KV
+    reader1 = GGUFReader(shards[0])
+    assert reader1.get_field("GGUF.tensor_count").contents() == 0
+    fields = {k: f.contents() for k, f in reader1.fields.items()}
+    assert fields["prism.hadamard.version"] == 1
+    assert fields["prism.hadamard.tied_output"] is False
+    assert fields["prism.hadamard.block_size"] == 256
+    assert fields["prism.hadamard.transform"] == HADAMARD_TRANSFORM
+    assert fields["prism.hadamard.axis"] == HADAMARD_AXIS
+    assert fields["prism.hadamard.sign_mode"] == "identity"
+    assert fields["prism.hadamard.weight_names"] == [
+        "blk.0.attn_q.weight", "blk.0.ffn_down_exps.weight", "blk.0.ffn_gate_exps.weight"]
+    assert fields["prism.hadamard.gdn_v_grouped"] is False
+    assert "prism.hadamard.sign_widths" not in fields
+    assert "prism.hadamard.inverse_weight_names" not in fields
+    assert fields["split.no"] == 0 and fields["split.count"] == 3 and fields["split.tensors.count"] == 4
+    assert fields["general.name"] == "hadamard-fold-split-test"
+
+    # folded tensor bytes in shards 2..3 match the single-file fold element-wise
+    folded_split: dict[str, np.ndarray] = {}
+    for shard in shards[1:]:
+        for tensor in GGUFReader(shard).tensors:
+            folded_split[tensor.name] = tensor.data
+    folded_single = {t.name: t.data for t in GGUFReader(tmp_path / "single-folded.gguf").tensors}
+    assert sorted(folded_split) == sorted(folded_single)
+    for name in folded_split:
+        np.testing.assert_array_equal(folded_split[name], folded_single[name])
+
+    # the norm tensor must be untouched
+    np.testing.assert_array_equal(folded_split["blk.0.attn_q_norm.weight"], tensors["blk.0.attn_q_norm.weight"])
+
+
+def test_split_in_place_refold_refused_and_files_unchanged(tmp_path):
+    tensors = make_split_tensors()
+    shards = make_split_gguf(tmp_path, tensors, stem="first")
+    fold_gguf(shards[0], None, ["blk\\.0\\.(attn_q|ffn_(gate|down)_exps)\\.weight"],
+              block_size=256, in_place=True)
+    hashes = [file_hash(s) for s in shards]
+
+    with pytest.raises(HadamardFoldError, match="already has"):
+        fold_gguf(shards[0], None, ["blk\\.0\\."], block_size=256, in_place=True)
+    assert [file_hash(s) for s in shards] == hashes
+
+    # non-matching patterns still fail, and no shard is touched
+    fresh = make_split_gguf(tmp_path, tensors, stem="second")
+    hashes = [file_hash(s) for s in fresh]
+    with pytest.raises(HadamardFoldError, match="no tensor matched"):
+        fold_gguf(fresh[0], None, ["nothing\\.matches"], block_size=256, in_place=True)
+    assert [file_hash(s) for s in fresh] == hashes
+
+
+def test_split_in_place_tied_output_across_shards(tmp_path):
+    tensors = make_split_tensors()
+    tensors["token_embd.weight"] = f32_to_bf16(np.random.default_rng(78).standard_normal((64, 512)) * 0.05)
+    shards = make_split_gguf(tmp_path, tensors)
+
+    result = fold_gguf(shards[0], None, ["blk\\.0\\.attn_q\\.weight", "token_embd.weight"],
+                       block_size=256, fold_embedding=True, in_place=True)
+    # output.weight exists in no shard, so the latent embedding is a tied inverse lookup
+    assert result.version == 2 and result.tied_output
+    assert result.weight_names == ["blk.0.attn_q.weight"]
+    assert result.inverse_weight_names == ["token_embd.weight"]
+
+    reader1 = GGUFReader(shards[0])
+    fields = {k: f.contents() for k, f in reader1.fields.items()}
+    assert fields["prism.hadamard.version"] == 2
+    assert fields["prism.hadamard.tied_output"] is True
+    assert fields["prism.hadamard.weight_names"] == ["blk.0.attn_q.weight"]
+    assert fields["prism.hadamard.inverse_weight_names"] == ["token_embd.weight"]
+
+    for shard in shards[1:]:
+        tensors_by_name = {t.name: t for t in GGUFReader(shard).tensors}
+        if "token_embd.weight" in tensors_by_name:
+            expected = fold_tensor(tensors["token_embd.weight"], GGMLQuantizationType.BF16, 256)
+            np.testing.assert_array_equal(tensors_by_name["token_embd.weight"].data, expected)
+
+
+def test_split_in_place_rejects_bad_inputs(tmp_path):
+    tensors = make_split_tensors()
+    shards = make_split_gguf(tmp_path, tensors)
+
+    # in_place refuses an output path
+    with pytest.raises(HadamardFoldError, match="output_path"):
+        fold_gguf(shards[0], tmp_path / "out.gguf", ["blk\\.0\\."], block_size=256, in_place=True)
+
+    # a single file (or a first shard with tensors) has no KV-only shard 1
+    single = tmp_path / "single.gguf"
+    writer = GGUFWriter(single, "flint")
+    writer.add_tensor("blk.0.attn_q.weight", tensors["blk.0.attn_q.weight"], raw_dtype=GGMLQuantizationType.BF16)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    with pytest.raises(HadamardFoldError, match="KV-only first shard"):
+        fold_gguf(single, None, ["blk\\.0\\."], block_size=256, in_place=True)
+
+    # block size must divide every selected input dimension across all shards
+    with pytest.raises(HadamardFoldError, match="does not divide input dimension 256"):
+        fold_gguf(shards[0], None, ["blk\\.0\\."], block_size=512, in_place=True)
+
+
+def test_split_in_place_cli(tmp_path):
+    tensors = make_split_tensors()
+    shards = make_split_gguf(tmp_path, tensors, stem="cli-model")
+    pattern = r"blk\.0\.(attn_q|ffn_(gate|down)_exps)\.weight"
+
+    result = subprocess.run(
+        [sys.executable, str(FOLD_SCRIPT), str(shards[0]), "--in-place", "--block-size", "256", pattern],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "no tensor matched" not in result.stderr
+
+    reader1 = GGUFReader(shards[0])
+    fields = {k: f.contents() for k, f in reader1.fields.items()}
+    assert fields["prism.hadamard.block_size"] == 256
+    assert fields["prism.hadamard.weight_names"] == [
+        "blk.0.attn_q.weight", "blk.0.ffn_down_exps.weight", "blk.0.ffn_gate_exps.weight"]
+    folded = {}
+    for shard in shards[1:]:
+        for tensor in GGUFReader(shard).tensors:
+            folded[tensor.name] = tensor.data
+    for name in fields["prism.hadamard.weight_names"]:
+        expected = fold_tensor(tensors[name], GGMLQuantizationType.BF16, 256)
+        np.testing.assert_array_equal(folded[name], expected)
+
+    # --in-place with an output filename is a usage error
+    bad = subprocess.run(
+        [sys.executable, str(FOLD_SCRIPT), str(shards[0]), str(tmp_path / "x.gguf"), "--in-place", pattern],
+        capture_output=True, text=True,
+    )
+    assert bad.returncode != 0
+    assert "--in-place" in bad.stderr

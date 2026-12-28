@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 from pathlib import Path
 from typing import Iterable, NamedTuple, Sequence
@@ -10,8 +11,8 @@ from typing import Iterable, NamedTuple, Sequence
 import numpy as np
 
 from .constants import GGMLQuantizationType, GGUFEndian, GGUFValueType, Keys
-from .gguf_reader import GGUFReader
-from .gguf_writer import GGUFWriter
+from .gguf_reader import GGUFReader, ReaderTensor
+from .gguf_writer import GGUFWriter, SHARD_NAME_FORMAT
 from .quants import quant_shape_to_byte_shape
 
 logger = logging.getLogger(__name__)
@@ -249,52 +250,43 @@ class FoldResult(NamedTuple):
     sign_mode: str
 
 
-def fold_gguf(
-    input_path: Path | str,
-    output_path: Path | str,
-    patterns: Sequence[str],
-    block_size: int = DEFAULT_BLOCK_SIZE,
-    sign_mode: str = "identity",
-    seed: int = 0,
-    signs_json: Path | str | None = None,
-    fold_embedding: bool = False,
-    gdn_v_grouped: bool = False,
-) -> FoldResult:
-    """Fold selected matmul weights of a BF16/F16 GGUF with a block FWHT rotation and write prism.hadamard.* metadata.
+_SHARD_NAME_RE = re.compile(r"^(?P<stem>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})\.gguf$", re.IGNORECASE)
 
-    Patterns follow the llama-quantize --tensor-type-file entry format (exact name or regex,
-    optionally suffixed with =type which is ignored). The output keeps every other tensor and
-    metadata key unchanged, so llama-quantize can quantize it afterwards.
-    """
-    input_path = Path(input_path)
-    output_path = Path(output_path)
-    if block_size < 1 or (block_size & (block_size - 1)) != 0:
-        raise HadamardFoldError(f"block size must be a power of two, got {block_size}")
-    if sign_mode not in ("identity", "explicit"):
-        raise HadamardFoldError(f"unsupported sign mode: {sign_mode!r}")
-    if not patterns:
-        raise HadamardFoldError("no tensor selection patterns given")
 
-    reader = GGUFReader(input_path, mode="r")
-    if reader.endianess != GGUFEndian.LITTLE:
-        raise HadamardFoldError("only little-endian GGUF files are supported")
-
-    hadamard_keys = [k for k in reader.fields if k.startswith("prism.hadamard.")]
-    if hadamard_keys:
+def _enumerate_split_shards(input_path: Path) -> list[Path]:
+    """Return all shard paths for a split first shard, or [input_path] for a single file."""
+    match = _SHARD_NAME_RE.match(input_path.name)
+    if match is None:
+        return [input_path]
+    if int(match.group("idx")) != 1:
         raise HadamardFoldError(
-            f"{input_path} already has {hadamard_keys[0]!r}; folding a folded model would corrupt it")
+            f"{input_path} is not the first shard of the split; pass the ...-00001-of-... shard")
+    total = int(match.group("total"))
+    if total < 2:
+        raise HadamardFoldError(f"{input_path} declares {total} shard(s); in-place folding needs a multi-shard split")
+    shards = [input_path.with_name(SHARD_NAME_FORMAT.format(match.group("stem"), i + 1, total)) for i in range(total)]
+    missing = [s for s in shards if not s.exists()]
+    if missing:
+        raise HadamardFoldError(f"split shard(s) not found: {', '.join(str(s) for s in missing)}")
+    return shards
 
+
+def _read_arch(source: Path, reader: GGUFReader) -> str:
     arch_field = reader.get_field(Keys.General.ARCHITECTURE)
     arch = arch_field.contents() if arch_field else ""
     if not isinstance(arch, str) or arch not in SUPPORTED_ARCHS:
         raise HadamardFoldError(
             f"architecture {arch!r} is not verified to apply the Hadamard activation transform "
             f"(supported: {', '.join(sorted(SUPPORTED_ARCHS))})")
+    return arch
 
-    selection = parse_selection(patterns, "tensor patterns")
-    tensors_by_name = {t.name: t for t in reader.tensors}
 
-    # fold_embedding folds token_embd.weight as an inverse-after-lookup latent table
+def _select_fold_targets(
+    tensors_by_name: dict[str, ReaderTensor],
+    selection: list[tuple[str, re.Pattern[str]]],
+    arch: str,
+    fold_embedding: bool,
+) -> tuple[list[str], list[str]]:
     forward_names: list[str] = []
     inverse_names: list[str] = []
     for name in tensors_by_name:
@@ -319,8 +311,14 @@ def fold_gguf(
         inverse_names.append("token_embd.weight")
     if not forward_names and not inverse_names:
         raise HadamardFoldError("no tensor matched the selection patterns")
+    return forward_names, inverse_names
 
-    all_names = forward_names + inverse_names
+
+def _validate_fold_targets(
+    tensors_by_name: dict[str, ReaderTensor],
+    all_names: list[str],
+    block_size: int,
+) -> list[int]:
     widths = sorted({int(tensors_by_name[name].shape[0]) for name in all_names})
     for name in all_names:
         tensor = tensors_by_name[name]
@@ -336,18 +334,286 @@ def fold_gguf(
             raise HadamardFoldError(
                 f"block size {block_size} does not divide input dimension {input_dim} of '{name}' "
                 "(this tool does not pad)")
+    return widths
 
+
+def _build_signs_table(
+    widths: list[int], block_size: int, sign_mode: str, seed: int, signs_json: Path | str | None,
+) -> dict[int, np.ndarray]:
     signs_table: dict[int, np.ndarray] = {}
-    if sign_mode == "explicit":
-        if signs_json is not None:
-            signs_table = parse_signs_json(Path(signs_json), block_size)
-            missing = [w for w in widths if w not in signs_table]
-            if missing:
+    if sign_mode != "explicit":
+        return signs_table
+    if signs_json is not None:
+        signs_table = parse_signs_json(Path(signs_json), block_size)
+        missing = [w for w in widths if w not in signs_table]
+        if missing:
+            raise HadamardFoldError(
+                f"sign table has no vector for input width(s) {missing}; "
+                "the runtime requires one per folded input dimension")
+    else:
+        signs_table = compute_sign_vectors(widths, seed)
+    return signs_table
+
+
+def _copy_reader_kv(writer: GGUFWriter, reader: GGUFReader) -> None:
+    # copy every metadata key; the arch key is written by the writer itself
+    for field in reader.fields.values():
+        if field.name == Keys.General.ARCHITECTURE or field.name.startswith("GGUF."):
+            continue
+        val_type = field.types[0]
+        sub_type = field.types[-1] if val_type == GGUFValueType.ARRAY else None
+        writer.add_key_value(field.name, field.contents(), val_type, sub_type=sub_type)
+
+
+def _add_prism_hadamard_kv(
+    writer: GGUFWriter,
+    version: int,
+    tied_output: bool,
+    block_size: int,
+    sign_mode: str,
+    sign_widths: list[int],
+    sign_values: list[int],
+    forward_names: list[str],
+    inverse_names: list[str],
+    gdn_v_grouped: bool,
+) -> None:
+    writer.add_prism_hadamard_version(version)
+    writer.add_prism_hadamard_tied_output(tied_output)
+    writer.add_prism_hadamard_block_size(block_size)
+    writer.add_prism_hadamard_transform(HADAMARD_TRANSFORM)
+    writer.add_prism_hadamard_axis(HADAMARD_AXIS)
+    writer.add_prism_hadamard_sign_mode(sign_mode)
+    if sign_widths:
+        writer.add_prism_hadamard_sign_widths(sign_widths)
+        writer.add_prism_hadamard_sign_values(sign_values)
+    writer.add_prism_hadamard_weight_names(sorted(forward_names))
+    if inverse_names:
+        writer.add_prism_hadamard_inverse_weight_names(inverse_names)
+    writer.add_prism_hadamard_gdn_v_grouped(gdn_v_grouped)
+
+
+def _fold_tensor_bytes_in_place(
+    shard: Path, tensor: ReaderTensor, block_size: int, signs: np.ndarray | None,
+) -> None:
+    """Rewrite a tensor's bytes in place, chunk by chunk; the fold keeps shape, dtype and size."""
+    ggml_type = tensor.tensor_type
+    input_dim = int(tensor.shape[0])
+    if ggml_type == GGMLQuantizationType.F16:
+        view_dtype, raw_row = np.float16, input_dim
+    elif ggml_type == GGMLQuantizationType.F32:
+        view_dtype, raw_row = np.float32, input_dim
+    else:
+        view_dtype, raw_row = np.uint8, input_dim * 2  # BF16 is stored as raw uint16 bits
+    n_rows = int(tensor.n_elements) // input_dim
+    chunk_rows = max(1, _FOLD_CHUNK_ELEMS // input_dim)
+    with open(shard, "r+b") as f:
+        for start in range(0, n_rows, chunk_rows):
+            stop = min(start + chunk_rows, n_rows)
+            f.seek(tensor.data_offset + start * raw_row)
+            raw = np.frombuffer(f.read((stop - start) * raw_row), dtype=np.uint8)
+            rows = _tensor_to_f64(raw.view(view_dtype).reshape(stop - start, raw_row), ggml_type)
+            folded = _f64_to_tensor(_fold_rows(rows, block_size, signs, inverse=False), ggml_type)
+            f.seek(tensor.data_offset + start * raw_row)
+            f.write(np.ascontiguousarray(folded).view(np.uint8).reshape(-1).tobytes())
+
+
+def _close_reader(reader: GGUFReader) -> None:
+    mmap = getattr(reader.data, "_mmap", None)
+    if mmap is not None:
+        mmap.close()
+
+
+def _rewrite_first_shard(
+    shard: Path,
+    reader: GGUFReader,
+    arch: str,
+    folded: dict[str, np.ndarray],
+    version: int,
+    tied_output: bool,
+    block_size: int,
+    sign_mode: str,
+    sign_widths: list[int],
+    sign_values: list[int],
+    forward_names: list[str],
+    inverse_names: list[str],
+    gdn_v_grouped: bool,
+) -> None:
+    tmp_path = shard.with_name(shard.name + ".fold-tmp")
+    writer = GGUFWriter(tmp_path, arch=arch, endianess=reader.endianess)
+    alignment = reader.get_field(Keys.General.ALIGNMENT)
+    if alignment is not None:
+        writer.data_alignment = alignment.contents()
+    _copy_reader_kv(writer, reader)
+    _add_prism_hadamard_kv(writer, version, tied_output, block_size, sign_mode,
+                           sign_widths, sign_values, forward_names, inverse_names, gdn_v_grouped)
+    for tensor in reader.tensors:
+        data = folded.get(tensor.name, tensor.data)
+        writer.add_tensor_info(tensor.name, data.shape, data.dtype, tensor.n_bytes,
+                               raw_dtype=tensor.tensor_type)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_ti_data_to_file()
+    for tensor in reader.tensors:
+        data = folded.get(tensor.name, tensor.data)
+        writer.write_tensor_data(data, tensor_endianess=reader.endianess)
+    writer.close()
+    _close_reader(reader)
+    os.replace(tmp_path, shard)
+
+
+def _fold_gguf_split_in_place(
+    input_path: Path,
+    patterns: Sequence[str],
+    block_size: int,
+    sign_mode: str,
+    seed: int,
+    signs_json: Path | str | None,
+    fold_embedding: bool,
+    gdn_v_grouped: bool,
+) -> FoldResult:
+    shards = _enumerate_split_shards(input_path)
+    readers = [GGUFReader(s, mode="r") for s in shards]
+
+    # every shard is checked before any of them is touched
+    for shard, reader in zip(shards, readers):
+        if reader.endianess != GGUFEndian.LITTLE:
+            raise HadamardFoldError("only little-endian GGUF files are supported")
+        hadamard_keys = [k for k in reader.fields if k.startswith("prism.hadamard.")]
+        if hadamard_keys:
+            raise HadamardFoldError(
+                f"{shard} already has {hadamard_keys[0]!r}; folding a folded model would corrupt it")
+
+    first_reader = readers[0]
+    if first_reader.tensors:
+        raise HadamardFoldError(
+            f"in-place folding needs a KV-only first shard, but {shards[0]} holds "
+            f"{len(first_reader.tensors)} tensor(s); use the output mode instead")
+    for i, (shard, reader) in enumerate(zip(shards, readers)):
+        no_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_NO)
+        count_field = reader.get_field(Keys.Split.LLM_KV_SPLIT_COUNT)
+        if no_field is not None and int(no_field.contents()) != i:
+            raise HadamardFoldError(f"{shard}: split.no is {no_field.contents()!r}, expected {i}")
+        if count_field is not None and int(count_field.contents()) != len(shards):
+            raise HadamardFoldError(f"{shard}: split.count is {count_field.contents()!r}, expected {len(shards)}")
+
+    arch = _read_arch(shards[0], first_reader)
+
+    tensors_by_name: dict[str, ReaderTensor] = {}
+    shard_of: dict[str, Path] = {}
+    for shard, reader in zip(shards, readers):
+        for tensor in reader.tensors:
+            if tensor.name in tensors_by_name:
                 raise HadamardFoldError(
-                    f"sign table has no vector for input width(s) {missing}; "
-                    "the runtime requires one per folded input dimension")
+                    f"tensor '{tensor.name}' appears in both {shard_of[tensor.name]} and {shard}")
+            tensors_by_name[tensor.name] = tensor
+            shard_of[tensor.name] = shard
+
+    selection = parse_selection(patterns, "tensor patterns")
+    forward_names, inverse_names = _select_fold_targets(tensors_by_name, selection, arch, fold_embedding)
+    all_names = forward_names + inverse_names
+    widths = _validate_fold_targets(tensors_by_name, all_names, block_size)
+    signs_table = _build_signs_table(widths, block_size, sign_mode, seed, signs_json)
+    sign_widths = sorted(signs_table)
+    sign_values = [int(v) for w in sign_widths for v in signs_table[w]]
+
+    # the selection spans all shards, so the tied-output decision is made before shard 1 is written
+    tied_output = bool(inverse_names) and "output.weight" not in tensors_by_name
+    version = 2 if tied_output else 1
+    if tied_output and not forward_names:
+        # the runtime refuses prism.hadamard.weight_names without entries, even for tied output
+        raise HadamardFoldError(
+            "tied output needs at least one forward-folded weight besides the latent token embedding")
+
+    folded_shard1: dict[str, np.ndarray] = {}
+    for name in all_names:
+        tensor = tensors_by_name[name]
+        signs = signs_table.get(int(tensor.shape[0])) if sign_mode == "explicit" else None
+        if shard_of[name] == shards[0]:
+            folded_shard1[name] = fold_tensor(tensor.data, tensor.tensor_type, block_size, signs=signs)
         else:
-            signs_table = compute_sign_vectors(widths, seed)
+            _fold_tensor_bytes_in_place(shard_of[name], tensor, block_size, signs)
+
+    _rewrite_first_shard(shards[0], first_reader, arch, folded_shard1, version, tied_output,
+                         block_size, sign_mode, sign_widths, sign_values, forward_names,
+                         inverse_names, gdn_v_grouped)
+
+    logger.info(
+        "Hadamard fold in place: H%d, sign_mode=%s, %d folded weight(s), %d inverse-lookup, "
+        "tied_output=%s, %d shard(s)",
+        block_size, sign_mode, len(forward_names), len(inverse_names), tied_output, len(shards))
+    return FoldResult(
+        weight_names=sorted(forward_names),
+        inverse_weight_names=inverse_names,
+        sign_widths=sign_widths,
+        sign_values=sign_values,
+        tied_output=tied_output,
+        version=version,
+        block_size=block_size,
+        sign_mode=sign_mode,
+    )
+
+
+def fold_gguf(
+    input_path: Path | str,
+    output_path: Path | str | None,
+    patterns: Sequence[str],
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    sign_mode: str = "identity",
+    seed: int = 0,
+    signs_json: Path | str | None = None,
+    fold_embedding: bool = False,
+    gdn_v_grouped: bool = False,
+    in_place: bool = False,
+) -> FoldResult:
+    """Fold selected matmul weights of a BF16/F16 GGUF with a block FWHT rotation and write prism.hadamard.* metadata.
+
+    Patterns follow the llama-quantize --tensor-type-file entry format (exact name or regex,
+    optionally suffixed with =type which is ignored). The output keeps every other tensor and
+    metadata key unchanged, so llama-quantize can quantize it afterwards.
+
+    With in_place=True the input must be the first shard of a split with a KV-only first shard:
+    shard 1 is rewritten with the prism.hadamard.* set on top of its existing KV, and the folded
+    tensors' bytes are patched in place inside shards 2..N. The fold changes neither shape,
+    dtype nor tensor size, so this is byte-safe.
+    """
+    input_path = Path(input_path)
+    output_path = Path(output_path) if output_path is not None else None
+    if block_size < 1 or (block_size & (block_size - 1)) != 0:
+        raise HadamardFoldError(f"block size must be a power of two, got {block_size}")
+    if sign_mode not in ("identity", "explicit"):
+        raise HadamardFoldError(f"unsupported sign mode: {sign_mode!r}")
+    if not patterns:
+        raise HadamardFoldError("no tensor selection patterns given")
+
+    if in_place:
+        if output_path is not None:
+            raise HadamardFoldError("in_place=True writes the input shards directly; output_path must be None")
+        return _fold_gguf_split_in_place(
+            input_path, patterns, block_size, sign_mode, seed, signs_json, fold_embedding, gdn_v_grouped)
+
+    if output_path is None:
+        raise HadamardFoldError("an output path is required when in_place is False")
+    if _SHARD_NAME_RE.match(input_path.name) is not None:
+        raise HadamardFoldError(
+            f"{input_path} is a split model; use in_place=True to fold it without creating a copy")
+
+    reader = GGUFReader(input_path, mode="r")
+    if reader.endianess != GGUFEndian.LITTLE:
+        raise HadamardFoldError("only little-endian GGUF files are supported")
+
+    hadamard_keys = [k for k in reader.fields if k.startswith("prism.hadamard.")]
+    if hadamard_keys:
+        raise HadamardFoldError(
+            f"{input_path} already has {hadamard_keys[0]!r}; folding a folded model would corrupt it")
+
+    arch = _read_arch(input_path, reader)
+
+    selection = parse_selection(patterns, "tensor patterns")
+    tensors_by_name = {t.name: t for t in reader.tensors}
+    forward_names, inverse_names = _select_fold_targets(tensors_by_name, selection, arch, fold_embedding)
+    all_names = forward_names + inverse_names
+    widths = _validate_fold_targets(tensors_by_name, all_names, block_size)
+    signs_table = _build_signs_table(widths, block_size, sign_mode, seed, signs_json)
     sign_widths = sorted(signs_table)
     sign_values = [int(v) for w in sign_widths for v in signs_table[w]]
 
@@ -369,28 +635,9 @@ def fold_gguf(
     alignment = reader.get_field(Keys.General.ALIGNMENT)
     if alignment is not None:
         writer.data_alignment = alignment.contents()
-
-    # copy every metadata key; the prism.hadamard.* set goes on top
-    for field in reader.fields.values():
-        if field.name == Keys.General.ARCHITECTURE or field.name.startswith("GGUF."):
-            continue
-        val_type = field.types[0]
-        sub_type = field.types[-1] if val_type == GGUFValueType.ARRAY else None
-        writer.add_key_value(field.name, field.contents(), val_type, sub_type=sub_type)
-
-    writer.add_prism_hadamard_version(version)
-    writer.add_prism_hadamard_tied_output(tied_output)
-    writer.add_prism_hadamard_block_size(block_size)
-    writer.add_prism_hadamard_transform(HADAMARD_TRANSFORM)
-    writer.add_prism_hadamard_axis(HADAMARD_AXIS)
-    writer.add_prism_hadamard_sign_mode(sign_mode)
-    if sign_widths:
-        writer.add_prism_hadamard_sign_widths(sign_widths)
-        writer.add_prism_hadamard_sign_values(sign_values)
-    writer.add_prism_hadamard_weight_names(sorted(forward_names))
-    if inverse_names:
-        writer.add_prism_hadamard_inverse_weight_names(inverse_names)
-    writer.add_prism_hadamard_gdn_v_grouped(gdn_v_grouped)
+    _copy_reader_kv(writer, reader)
+    _add_prism_hadamard_kv(writer, version, tied_output, block_size, sign_mode,
+                           sign_widths, sign_values, forward_names, inverse_names, gdn_v_grouped)
 
     for tensor in reader.tensors:
         data = folded[tensor.name] if tensor.name in folded else tensor.data
