@@ -1966,7 +1966,12 @@ class GGUFWriter:
                 raise ValueError("Invalid GGUF metadata array, expecting sequence")
 
             if len(val) == 0:
-                raise ValueError("Invalid GGUF metadata array. Empty array")
+                # valid as long as the element type is known (metadata copy path)
+                if sub_type is None or sub_type == GGUFValueType.ARRAY:
+                    raise ValueError("Invalid GGUF metadata array. Empty array")
+                kv_data += self._pack("I", sub_type)
+                kv_data += self._pack("Q", 0)
+                return bytes(kv_data)
 
             if sub_type is not None:
                 ltype = sub_type
