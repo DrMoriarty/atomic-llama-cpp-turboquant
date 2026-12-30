@@ -2230,8 +2230,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    // the embedding gather (GET_ROWS) is scheduled to the backend that holds the weight,
+    // so keep it with the first computed layer: with GPU offload this avoids a CPU split
+    // and a copy of the gathered rows on every token
+    pimpl->dev_input = get_layer_buft_list(0);
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
