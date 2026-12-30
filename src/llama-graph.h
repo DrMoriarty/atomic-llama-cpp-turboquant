@@ -1299,6 +1299,15 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    // merged gate+up FFN (silu): one mul_mat over the [n_embd, 2*n_ff] weight (gate rows first),
+    // then the merged form of the GLU op reads the gate/up halves of each row directly
+    ggml_tensor * build_ffn_gate_up(
+             ggml_tensor * cur,
+             ggml_tensor * gate_up,
+             ggml_tensor * down,
+             ggml_tensor * down_b,
+                     int   il) const;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,

@@ -7,6 +7,7 @@
 // note: almost all graphs require at least sqrtf, so include cmath globally
 #include <cmath>
 #include <map>
+#include <vector>
 
 class llama_memory_hybrid_idx_context;
 
@@ -671,6 +672,7 @@ struct llama_model_flint : public llama_model_base {
     llama_model_flint(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void load_tensors_post(llama_model_loader & ml) override;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -678,6 +680,14 @@ struct llama_model_flint : public llama_model_base {
 
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    // layers whose q/k/v and shexp gate/up weights are merged into one matmul weight at load
+    std::vector<int> qkv_merge_layers;
+    std::vector<int> shexp_merge_layers;
+
+    // storage for the merged weights (tensor metadata + device buffers)
+    std::vector<ggml_context_ptr> merge_ctxs;
+    std::vector<ggml_backend_buffer_ptr> merge_bufs;
 };
 
 struct llama_model_qwen3vl : public llama_model_base {

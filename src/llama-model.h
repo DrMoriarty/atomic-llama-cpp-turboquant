@@ -399,6 +399,8 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_shexp     = nullptr;
     struct ggml_tensor * ffn_down_shexp     = nullptr;
     struct ggml_tensor * ffn_up_shexp       = nullptr;
+    // merged [n_embd, 2*n_ff_shexp] gate_up weight (gate rows first); set by the loader or by a load-time merge
+    struct ggml_tensor * ffn_gate_up_shexp  = nullptr;
 
     // ff adjugate experts (chexps)
     struct ggml_tensor * ffn_gate_chexps     = nullptr;
@@ -1161,6 +1163,10 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // called after the backend buffers are created, before tensor data is loaded;
+    // archs can merge skipped GGUF tensors into derived weights here
+    virtual void load_tensors_post(llama_model_loader & ml);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

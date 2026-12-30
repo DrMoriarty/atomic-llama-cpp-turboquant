@@ -1,5 +1,8 @@
 #include "models.h"
 
+#include <map>
+#include <vector>
+
 void llama_model_flint::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,   hparams.n_layer_dense_lead);
@@ -17,10 +20,38 @@ void llama_model_flint::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_flint::load_arch_tensors(llama_model_loader &) {
+void llama_model_flint::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_ff_exp        = hparams.n_ff_exp();
+
+    // merge separate weight pairs into one matmul weight at load (row concat, GGUF untouched):
+    // q/k/v -> one [n_embd, n_embd_qkv] matvec, shexp gate/up -> one [n_embd, 2*n_ff_shexp] matvec
+    const char * merge_env = getenv("LLAMA_MERGE_WEIGHTS");
+    const bool can_merge = (!merge_env || strcmp(merge_env, "0") != 0) && !ml.no_alloc && !ml.files.empty();
+
+    // meta of a GGUF tensor, nullptr if absent
+    auto weight_meta = [&](enum llm_tensor t, int bid) -> const ggml_tensor * {
+        const auto * w = ml.get_weight(tn(t, "weight", bid).str().c_str());
+        return w ? w->tensor : nullptr;
+    };
+
+    // all parts of a merge must exist with one type and the same row width
+    auto mergeable = [&](std::initializer_list<std::pair<enum llm_tensor, int64_t>> parts, int bid) -> bool {
+        ggml_type type = GGML_TYPE_COUNT;
+        for (const auto & [t, n_rows] : parts) {
+            const ggml_tensor * meta = weight_meta(t, bid);
+            if (!meta || meta->ne[1] != n_rows) {
+                return false;
+            }
+            if (type == GGML_TYPE_COUNT) {
+                type = meta->type;
+            } else if (meta->type != type) {
+                return false;
+            }
+        }
+        return true;
+    };
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
 
@@ -32,7 +63,24 @@ void llama_model_flint::load_arch_tensors(llama_model_loader &) {
 
         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
 
-        create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head, n_embd_k_gqa, n_embd_v_gqa, 0);
+        const int64_t n_embd_q = n_embd_head_k * n_head;
+
+        if (can_merge && mergeable({{LLM_TENSOR_ATTN_Q, n_embd_q}, {LLM_TENSOR_ATTN_K, n_embd_k_gqa}, {LLM_TENSOR_ATTN_V, n_embd_v_gqa}}, i)) {
+            // the separate tensors are skipped and merged into one attn_qkv weight after load
+            create_tensor_qkv(layer, i, n_embd, n_embd_q, n_embd_k_gqa, n_embd_v_gqa, TENSOR_SKIP);
+            qkv_merge_layers.push_back(i);
+        } else if (!ml.files.empty()) {
+            create_tensor_qkv(layer, i, n_embd, n_embd_q, n_embd_k_gqa, n_embd_v_gqa, 0);
+        } else {
+            // dummy models get a virtual merged tensor so that the graph is bit-exact across save/load
+            layer.wqkv = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "weight", i), {n_embd, n_embd_q + n_embd_k_gqa + n_embd_v_gqa}, TENSOR_NOT_REQUIRED);
+            layer.wqkv_b = create_tensor(tn(LLM_TENSOR_ATTN_QKV, "bias", i), {n_embd_q + n_embd_k_gqa + n_embd_v_gqa}, TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
+            if (!layer.wqkv_b) {
+                layer.wq_b = create_tensor(tn(LLM_TENSOR_ATTN_Q, "bias", i), {n_embd_q}, TENSOR_NOT_REQUIRED);
+                layer.wk_b = create_tensor(tn(LLM_TENSOR_ATTN_K, "bias", i), {n_embd_k_gqa}, TENSOR_NOT_REQUIRED);
+                layer.wv_b = create_tensor(tn(LLM_TENSOR_ATTN_V, "bias", i), {n_embd_v_gqa}, TENSOR_NOT_REQUIRED);
+            }
+        }
         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
 
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, 0);
@@ -63,9 +111,23 @@ void llama_model_flint::load_arch_tensors(llama_model_loader &) {
             layer.ffn_up_exps   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {  n_embd, n_ff_exp, n_expert}, 0);
 
             // Shared expert branch
-            layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, hparams.n_ff_shexp}, 0);
-            layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {        hparams.n_ff_shexp, n_embd}, 0);
-            layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, hparams.n_ff_shexp}, 0);
+            const int64_t n_ff_shexp = hparams.n_ff_shexp;
+
+            // dummy models get a virtual merged tensor so that the merged path is bit-exact across save/load
+            layer.ffn_gate_up_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", i), {n_embd, 2*n_ff_shexp}, TENSOR_NOT_REQUIRED);
+            if (layer.ffn_gate_up_shexp) {
+                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
+            } else if (can_merge && mergeable({{LLM_TENSOR_FFN_GATE_SHEXP, n_ff_shexp}, {LLM_TENSOR_FFN_UP_SHEXP, n_ff_shexp}}, i)) {
+                // the gate/up tensors are skipped and merged into one gate_up weight after load
+                create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, TENSOR_SKIP);
+                create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, TENSOR_SKIP);
+                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
+                shexp_merge_layers.push_back(i);
+            } else {
+                layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
+                layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
+                layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
+            }
         }
     }
 }
@@ -162,12 +224,19 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
             cb(moe_out, "ffn_moe_out", il);
 
             {
-                ggml_tensor * ffn_shexp =
-                    build_ffn(cur,
+                ggml_tensor * ffn_shexp;
+                if (model.layers[il].ffn_gate_up_shexp) {
+                    ffn_shexp = build_ffn_gate_up(cur,
+                        model.layers[il].ffn_gate_up_shexp,
+                        model.layers[il].ffn_down_shexp,
+                        nullptr, il);
+                } else {
+                    ffn_shexp = build_ffn(cur,
                         model.layers[il].ffn_up_shexp, NULL,
                         model.layers[il].ffn_gate_shexp, NULL,
                         model.layers[il].ffn_down_shexp, NULL,
                         NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+                }
                 cb(ffn_shexp, "ffn_shexp", il);
 
                 cur = ggml_add(ctx0, moe_out, ffn_shexp);
@@ -194,4 +263,103 @@ llama_model_flint::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+// merge the skipped weight parts into single matmul weights (byte concat of rows: quantized
+// rows are self-contained, so the merged weight is identical to loading a fused GGUF tensor)
+void llama_model_flint::load_tensors_post(llama_model_loader & ml) {
+    if (qkv_merge_layers.empty() && shexp_merge_layers.empty()) {
+        return;
+    }
+
+    struct merge_task {
+        ggml_tensor * dst = nullptr;
+        ggml_tensor ** slot = nullptr;
+        // part weight, destination byte offset
+        std::vector<std::pair<const llama_model_loader::llama_tensor_weight *, size_t>> parts;
+    };
+
+    std::vector<merge_task> tasks;
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_by_buft;
+
+    auto queue_merge = [&](ggml_tensor ** slot, const char * name,
+            std::initializer_list<std::pair<const char *, int64_t>> parts,
+            const char * anchor_name) {
+        ggml_type type = GGML_TYPE_COUNT;
+        int64_t n_rows = 0;
+        merge_task task;
+        task.slot = slot;
+
+        for (const auto & [pname, part_rows] : parts) {
+            const auto * w = ml.get_weight(pname);
+            GGML_ASSERT(w);
+            if (type == GGML_TYPE_COUNT) {
+                type = w->tensor->type;
+            }
+            task.parts.push_back({w, n_rows*ggml_row_size(type, w->tensor->ne[0])});
+            n_rows += part_rows;
+        }
+
+        // one context per buffer type -> one buffer per buffer type;
+        // place the merged weight with the other matmul weights of its layer
+        const auto buft_it = ml.matmul_weight_bufts.find(anchor_name);
+        GGML_ASSERT(buft_it != ml.matmul_weight_bufts.end());
+        ggml_backend_buffer_type_t buft = buft_it->second;
+        auto it = ctx_by_buft.find(buft);
+        if (it == ctx_by_buft.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ ggml_tensor_overhead()*(qkv_merge_layers.size() + shexp_merge_layers.size()),
+                /*.mem_buffer =*/ NULL,
+                /*.no_alloc   =*/ true,
+            };
+            ggml_context * ctx = ggml_init(params);
+            GGML_ASSERT(ctx);
+            it = ctx_by_buft.emplace(buft, ctx).first;
+            merge_ctxs.emplace_back(ctx);
+        }
+
+        // the merged tensor is 2D: [row width, total rows]
+        ggml_tensor * dst = ggml_new_tensor_2d(it->second, type, task.parts.front().first->tensor->ne[0], n_rows);
+        ggml_set_name(dst, name);
+        task.dst = dst;
+        *slot = dst;
+        tasks.push_back(std::move(task));
+    };
+
+    for (int il : qkv_merge_layers) {
+        queue_merge(&layers[il].wqkv, tn(LLM_TENSOR_ATTN_QKV, "weight", il).str().c_str(), {
+            {tn(LLM_TENSOR_ATTN_Q, "weight", il).str().c_str(), hparams.n_embd_head_k(il)*hparams.n_head(il)},
+            {tn(LLM_TENSOR_ATTN_K, "weight", il).str().c_str(), hparams.n_embd_k_gqa(il)},
+            {tn(LLM_TENSOR_ATTN_V, "weight", il).str().c_str(), hparams.n_embd_v_gqa(il)},
+        }, tn(LLM_TENSOR_ATTN_OUT, "weight", il).str().c_str());
+    }
+
+    for (int il : shexp_merge_layers) {
+        queue_merge(&layers[il].ffn_gate_up_shexp, tn(LLM_TENSOR_FFN_GATE_UP_SHEXP, "weight", il).str().c_str(), {
+            {tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", il).str().c_str(), hparams.n_ff_shexp},
+            {tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", il).str().c_str(), hparams.n_ff_shexp},
+        }, tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", il).str().c_str());
+    }
+
+    // allocate the merged weights next to the other matmul weights of their device
+    for (const auto & [buft, ctx] : ctx_by_buft) {
+        ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft) };
+        if (!buf) {
+            throw std::runtime_error("failed to allocate merged weight buffer");
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        merge_bufs.push_back(std::move(buf));
+    }
+
+    // copy the part data into the merged weights
+    std::vector<uint8_t> staging;
+    for (const auto & task : tasks) {
+        for (const auto & [w, offs] : task.parts) {
+            const size_t nbytes = ggml_nbytes(w->tensor);
+            staging.resize(nbytes);
+            const void * data = ml.load_data_range(*w, 0, nbytes, staging.data());
+            ggml_backend_tensor_set(task.dst, data, offs, nbytes);
+        }
+        LLAMA_LOG_INFO("%s: merged %s (%zu parts)\n", __func__, ggml_get_name(task.dst), task.parts.size());
+    }
 }

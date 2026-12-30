@@ -2508,6 +2508,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     );
 }
 
+ggml_tensor * llm_graph_context::build_ffn_gate_up(
+         ggml_tensor * cur,
+         ggml_tensor * gate_up,
+         ggml_tensor * down,
+         ggml_tensor * down_b,
+                 int   il) const {
+    gate_up = build_lora_mm(gate_up, cur); // [2*n_ff, n_tokens]
+    cb(gate_up, "ffn_gate_up", il);
+
+    cur = ggml_swiglu(ctx0, gate_up);
+    cb(cur, "ffn_swiglu", il);
+
+    cur = build_lora_mm(down, cur);
+    cb(cur, "ffn_down", il);
+
+    if (down_b) {
+        cur = ggml_add(ctx0, cur, down_b);
+        cb(cur, "ffn_down_b", il);
+    }
+
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,

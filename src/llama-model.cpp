@@ -2097,14 +2097,25 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
-    if (getenv("LLAMA_MOE_AMAX_SKIP") != nullptr) {
-        LLAMA_LOG_WARN("LLAMA_MOE_AMAX_SKIP is set - the MoE amax rescaling is disabled\n");
+    if (getenv("LLAMA_MOE_AMAX_SKIP")) {
+        // the amax rescale (10 graph nodes per MoE layer + 2 extra passes over the expert activation)
+        // is off by default for the archs that take it; LLAMA_MOE_AMAX_SKIP=0 restores it
+        if (strcmp(getenv("LLAMA_MOE_AMAX_SKIP"), "0") == 0) {
+            LLAMA_LOG_WARN("%s: LLAMA_MOE_AMAX_SKIP=0 - the MoE amax rescaling is enabled\n", __func__);
 
-        if (llm_arch_mmid_down_bf16(arch)) {
-            for (const auto & layer : layers) {
-                if (layer.ffn_down_exps) {
-                    prec_policy.set_src1(layer.ffn_down_exps, GGML_PREC_BF16);
+            if (llm_arch_mmid_down_bf16(arch)) {
+                for (const auto & layer : layers) {
+                    if (layer.ffn_down_exps) {
+                        prec_policy.set_src1(layer.ffn_down_exps, GGML_PREC_F32);
+                    }
                 }
+            }
+        }
+    } else if (llm_arch_mmid_down_bf16(arch)) {
+        // bf16 activations for the down mmid let the backends skip the amax rescale
+        for (const auto & layer : layers) {
+            if (layer.ffn_down_exps) {
+                prec_policy.set_src1(layer.ffn_down_exps, GGML_PREC_BF16);
             }
         }
     }
@@ -2390,6 +2401,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
+    // load-time weight merges: read GGUF data and allocate the merged weights before
+    // load_all_data, which unmaps the unused head/tail fragments of the mappings
+    load_tensors_post(ml);
+
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
 
@@ -2451,6 +2466,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
 // make one Hadamard matrix per block size and one sign vector per width (the GGUF does not contain them)
 // each tensor goes on the buffer type of its weights (never a CPU extra type), and each transform goes in hdmd.rot or hdmd.inv
+void llama_model_base::load_tensors_post(llama_model_loader &) {
+}
+
 void llama_model_base::load_tensors_hadamard() {
     if (hdmd.weight_blocks.empty() && hdmd.inverse_blocks.empty()) {
         return;

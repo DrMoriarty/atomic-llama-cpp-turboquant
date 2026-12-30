@@ -1563,13 +1563,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
             const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            // an explicit skip is intentional (e.g. a tensor merged into another one), keep it quiet
+            if (flags & TENSOR_SKIP) {
+                LLAMA_LOG_DEBUG("tensor %s (size = %zu bytes) skipped\n", tn.str().c_str(), nbytes);
+                skipped_tensors.insert(tn.str());
+            } else {
+                LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
+            }
 
             size_data -= nbytes;
             n_created++;
-            if (flags & TENSOR_SKIP) {
-                skipped_tensors.insert(tn.str());
-            }
 
             return nullptr;
         }
