@@ -32,6 +32,11 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// a fit probe could not load the model at all: an input error (bad path or file), not a fitting error
+class common_params_fit_load_exception : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 const char * common_moe_cache_tensor_override_pattern() {
     return "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
 }
@@ -326,7 +331,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (model == nullptr) {
-        throw std::runtime_error("failed to load model");
+        throw common_params_fit_load_exception("failed to load model");
     }
 
     llama_context_ptr ctx(llama_init_from_model(model.get(), *cparams));
@@ -437,7 +442,7 @@ std::vector<common_memory_breakdown_row> common_fit_measure(
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
-        throw std::runtime_error("failed to load model");
+        throw common_params_fit_load_exception("failed to load model");
     }
 
     llama_context_ptr ctx(llama_init_from_model(model.get(), *cparams));
@@ -1662,6 +1667,10 @@ enum common_params_fit_status common_fit_params(
     try {
         common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, moe_cache, margins, n_ctx_min, extra, log_level);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+    } catch (const common_params_fit_load_exception & e) {
+        // an input error (bad model path or file), the real load reports the details
+        LOG_WRN("%s: skipping fit, model could not be loaded: %s\n", __func__, e.what());
+        status = COMMON_PARAMS_FIT_STATUS_FAILURE;
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
         status = COMMON_PARAMS_FIT_STATUS_FAILURE;
