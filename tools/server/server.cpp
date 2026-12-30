@@ -702,6 +702,9 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // note: this is guaranteed to out-live ctx_http and tools
     server_mcp mcp_mgr;
 
+    // set by shutdown_handler when a signal arrives before start_loop() runs, see below
+    std::atomic<bool> shutdown_requested = false;
+
     // struct that contains llama context and inference
     server_context ctx_server;
     server_routes  routes(params, ctx_server);
@@ -745,6 +748,21 @@ static int server_run_instance(common_params & params, server_role & role, commo
         clean_up();
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
+    }
+
+    // install the signal handlers before the download and the model load, so a signal during
+    // a long load terminates through the graceful path instead of the default disposition
+    shutdown_handler = [&](int) {
+        shutdown_requested.store(true);
+        sse_stopping.store(true);
+        mcp_mgr.shutdown();
+        // this will unblock start_loop() if it is running; before that, shutdown_requested covers it
+        ctx_server.terminate();
+    };
+
+    server_signal_handlers sig_handlers;
+    if (opts.install_signal_handlers) {
+        sig_handlers.install();
     }
 
     // -hf / docker: download if needed and resolve the local path. a child resolves what the router downloaded
@@ -800,6 +818,14 @@ static int server_run_instance(common_params & params, server_role & role, commo
         return 1;
     }
 
+    // the load itself cannot be cancelled, so a signal during it exits here, once the load returns
+    if (shutdown_requested.load()) {
+        SRV_INF("%s", "signal received during model load, exiting...\n");
+        clean_up();
+        ctx_http.join();
+        return 0;
+    }
+
     routes.update_meta(ctx_server);
     ctx_http.is_ready.store(true);
 
@@ -817,18 +843,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
             data["memory"] = memory;
         }
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
-    }
-
-    shutdown_handler = [&](int) {
-        sse_stopping.store(true);
-        mcp_mgr.shutdown();
-        // this will unblock start_loop()
-        ctx_server.terminate();
-    };
-
-    server_signal_handlers sig_handlers;
-    if (opts.install_signal_handlers) {
-        sig_handlers.install();
     }
 
     server_connect connect_proc;

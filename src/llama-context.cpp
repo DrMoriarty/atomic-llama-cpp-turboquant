@@ -2,6 +2,7 @@
 
 #include "../ggml/src/ggml-backend-moe-cache.h"
 #include "ggml.h"
+#include "../ggml/src/ggml-impl.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -31,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <map>
 #include <string>
 #include <unordered_map>
 
@@ -1582,6 +1584,37 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        if (getenv("LLAMA_GRAPH_OPS")) {
+            std::map<std::string, int> ops;
+            for (int i = 0; i < gf->n_nodes; ++i) {
+                if (ggml_op_is_empty(gf->nodes[i]->op)) {
+                    continue;
+                }
+                ops[ggml_op_desc(gf->nodes[i])]++;
+            }
+            std::string s = format("%s: tg graph ops (%d nodes):", __func__, gf->n_nodes);
+            for (auto & kv : ops) {
+                s += format(" %s=%d", kv.first.c_str(), kv.second);
+            }
+            LLAMA_LOG_INFO("%s\n", s.c_str());
+
+            const char * dump_path = getenv("LLAMA_GRAPH_DUMP");
+            if (dump_path) {
+                FILE * f = fopen(dump_path, "w");
+                for (int i = 0; i < gf->n_nodes; ++i) {
+                    const ggml_tensor * n = gf->nodes[i];
+                    std::string srcs;
+                    for (int j = 0; j < GGML_MAX_SRC && n->src[j]; ++j) {
+                        srcs += format(" %d", ggml_hash_find(&gf->visited_hash_set, n->src[j]));
+                    }
+                    fprintf(f, "%d %s %s [%lld %lld %lld %lld]%s\n", i, ggml_op_desc(n),
+                            n->name ? n->name : "", (long long) n->ne[0], (long long) n->ne[1],
+                            (long long) n->ne[2], (long long) n->ne[3], srcs.c_str());
+                }
+                fclose(f);
+            }
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
