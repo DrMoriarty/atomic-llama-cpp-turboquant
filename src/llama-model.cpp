@@ -1755,6 +1755,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_LFM3:
             case LLM_ARCH_DFLASH: // dflash.cpp reads fc, attn/ffn conv_proj and the attn/ffn weights only through build_lora_mm
             case LLM_ARCH_FLINT: // flint.cpp reads attn/ffn/MoE weights only through build_lora_mm/build_lora_mm_id
+            case LLM_ARCH_GEMMA4: // gemma4.cpp reads attn/FFN/MoE weights only through build_lora_mm/build_lora_mm_id
                 break;
             default:
                 throw std::runtime_error(format(

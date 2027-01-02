@@ -59,7 +59,12 @@ llama-quantize --fold='blk\..*\.ffn_(gate|up|down)_exps' \
   are not on a verified Hadamard-aware matmul path (norms, biases) are skipped with a
   warning.
 - `--fold-block-size n` (default 512) is the FWHT block size; it must be a power of two
-  dividing every folded input dimension (no padding is applied).
+  dividing every folded input dimension (no padding is applied). One run writes one
+  `prism.hadamard.block_size` for all folded tensors, so the block size must divide
+  `ne[0]` of EVERY folded tensor. For example, gemma4 expert sets contain both
+  `ffn_down_exps` (ne[0]=704 = 2^6*11) and `ffn_gate_up_exps` (ne[0]=2816 = 2^8*11),
+  so folding the full expert pattern limits the block size to 64; 256 is only usable
+  when the fold pattern covers `ffn_gate_up_exps` alone.
 - `--fold-embedding` also folds `token_embd.weight` as an inverse-after-lookup latent
   table (sets `tied_output=true` and version 2 when `output.weight` is absent).
 - `--fold-gdn-v-grouped` declares the GDN `ssm_out` projection kept in grouped V head
@@ -72,7 +77,7 @@ llama-quantize --fold='blk\..*\.ffn_(gate|up|down)_exps' \
   fold files are created.
 - Only the archs the runtime verified to apply the activation transform on every folded
   weight are accepted: llama, qwen3, qwen3moe, qwen35, qwen35moe, qwen3next, lfm3,
-  dflash and flint.
+  dflash, flint and gemma4.
 
 The fold reproduces the `gguf_hadamard_fold` arithmetic (f64 FWHT, BF16/F16/F32
 round-to-nearest-even storage), so for the same selection, block size and signs the

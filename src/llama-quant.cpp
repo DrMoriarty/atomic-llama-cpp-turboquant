@@ -300,6 +300,7 @@ static hadamard_fold_state hadamard_fold_setup(
         case LLM_ARCH_LFM3:
         case LLM_ARCH_DFLASH:
         case LLM_ARCH_FLINT:
+        case LLM_ARCH_GEMMA4:
             break;
         default:
             throw std::runtime_error(format(
