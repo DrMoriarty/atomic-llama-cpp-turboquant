@@ -698,7 +698,8 @@ static ggml_type fallback_type_for(const ggml_type target_type) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:  return GGML_TYPE_Q4_0;
+        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_PTQ1_0: return GGML_TYPE_Q4_0;
         case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
         case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
